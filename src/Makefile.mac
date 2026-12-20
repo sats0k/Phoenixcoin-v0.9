@@ -33,10 +33,6 @@ BOOST_LIB_SUFFIX =
 BOOST_INCLUDE_PATH =
 BOOST_LIB_PATH =
 
-BDB_LIB_SUFFIX =
-BDB_INCLUDE_PATH =
-BDB_LIB_PATH =
-
 # OpenSSL 3.5 or newer is required: key.cpp uses the provider API and
 # hs/hybrid_signer.cpp needs EVP_PKEY_ML_DSA_65.
 OPENSSL_LIB_SUFFIX =
@@ -49,11 +45,11 @@ SECP256K1_LIB_PATH =
 DEFS = -DMSG_NOSIGNAL=0 -DBOOST_SPIRIT_THREADSAFE
 
 INCS = $(addprefix -I,$(CURDIR) $(CURDIR)/obj $(DEPSDIR)/include \
-$(BOOST_INCLUDE_PATH) $(BDB_INCLUDE_PATH) $(OPENSSL_INCLUDE_PATH) \
+$(BOOST_INCLUDE_PATH) $(OPENSSL_INCLUDE_PATH) \
 $(SECP256K1_INCLUDE_PATH))
 
 LIBS = -L$(DEPSDIR)/lib \
-$(addprefix -L,$(BOOST_LIB_PATH) $(BDB_LIB_PATH) $(OPENSSL_LIB_PATH) \
+$(addprefix -L,$(BOOST_LIB_PATH) $(OPENSSL_LIB_PATH) \
 $(SECP256K1_LIB_PATH))
 
 LIBS += \
@@ -61,7 +57,6 @@ LIBS += \
     -lboost_filesystem$(BOOST_LIB_SUFFIX) \
     -lboost_thread$(BOOST_LIB_SUFFIX) \
     -lboost_chrono$(BOOST_LIB_SUFFIX) \
-    -ldb_cxx$(BDB_LIB_SUFFIX) \
     -llmdb \
     -lssl$(OPENSSL_LIB_SUFFIX) \
     -lcrypto$(OPENSSL_LIB_SUFFIX)
@@ -111,7 +106,6 @@ OBJS = \
     obj/wallet.o \
     obj/walletdb.o \
     obj/lmdbdb.o \
-    obj/bdb_kv.o \
     obj/lmdb_kv.o \
     obj/hybrid_signer.o \
     obj/hybrid_verify.o \

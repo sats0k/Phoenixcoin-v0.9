@@ -12,6 +12,35 @@ Changes since v0.8.4.
 
 ### Added
 
+- This is the LMDB-only release. The daemon, GUI, test binary and standard
+  build environment do not link Berkeley DB. New and existing LMDB
+  installations start normally, while a Berkeley DB data directory is refused
+  with explicit guidance. The converter that supported the migration window
+  (read-only sources, verified transactional copy, restartable installs and
+  older Berkeley DB compatibility) was published separately and has now been
+  archived; it is no longer part of this tree. See
+  `doc/archive/bdb-migration.md` for recovery with the archived release.
+- A locked (encrypted) wallet keeps showing its hybrid holdings instead of
+  hiding them.
+  `listhybridaddresses` now walks the at-rest `mapHybridKeyDisk` records
+  as well as the decrypted keys, so addresses, labels and creation times
+  survive the lock, and `IsMine()` reports every hybrid script form the
+  wallet owns as `MINE_WATCH_ONLY` while the key material is still
+  encrypted: `TX_HYBRID_PUBKEYHASH`, `TX_HYBRID_PUBKEY`, and a
+  `TX_HYBRID_MULTISIG` whose keys the wallet holds in full (a partially
+  owned multisig stays `MINE_NO`). Coin control, the balance and
+  `listunspent` list these outputs again, while coin selection still skips
+  them: `AvailableCoins()` marks watch-only outputs non-spendable and
+  `SelectCoinsMinConf()` drops those, so they are never handed to
+  `SignSignature`.
+- The ownership reverse index `CWallet::mapHybridKeyByLegacyID` now also
+  covers the encrypted `mapHybridKeyDisk` records (their `secpPub` is
+  stored in the clear) and is invalidated when either map changes size,
+  on top of the `fHybridLegacyIndexDirty` flag. Loaded keys are indexed
+  first, so a materialised, spendable record still wins a tie.
+  `GetHybridKeyIDByLegacyKeyID()` keeps its loaded-only contract, so
+  mining, `sendtoaddress` and `EnsureHybridKey` are unchanged while
+  locked.
 - A production hybrid-key invariant check, `CWallet::CheckHybridKeys()`,
   exposed as `checkhybridkeys [deep]`. It proves that every hybrid key has
   both its `hyb` record and its legacy ECDSA keystore record, that
@@ -45,6 +74,16 @@ Changes since v0.8.4.
 
 ### Fixed
 
+- Startup errors for a Berkeley DB data directory, `-salvagewallet` and the
+  removed backend options no longer tell operators to run `phoenix-db-migrate`,
+  which is no longer built or shipped. They name the archived converter release
+  and the migration guide in `doc/archive/bdb-migration.md` instead.
+- The wallet no longer loses its fail-closed protection when the environment
+  is deleted. `wallet.backend` is written atomically after every successful
+  LMDB wallet open, so a later missing `wallet/` is reported as data loss
+  instead of silently creating an empty wallet. A markerless wallet from an
+  earlier build gains the marker on its next successful start. The chain index
+  remains markerless because it can be rebuilt from the block files.
 - Hybrid key generation and keypool top-up could persist the `hyb` record
   without the matching legacy ECDSA `key`/`ckey` record, leaving a key whose
   legacy half was unusable after a restart. A new
@@ -68,11 +107,40 @@ Changes since v0.8.4.
   The static branch had used `-llmdb`, so a system with both
   `/usr/lib/liblmdb.so` and `/usr/lib/liblmdb.a` still produced a binary
   with a shared LMDB dependency. `LMDB_INCLUDE_PATH`, `LMDB_LIB_PATH` and
-  `LMDB_LIB_SUFFIX` are available for non-default installations, matching
-  the Berkeley DB variables.
+  `LMDB_LIB_SUFFIX` are available for non-default installations, matching the
+  other dependency variables.
+- The hybrid objects in `src/Makefile.linux` rebuilt only when their own
+  `.cpp` changed: their rules carried no `-MMD`, so editing a shared
+  header such as `wallet.h` rebuilt the rest of the binary but left
+  `rpchybrid.o`, `wallet_hybrid_address.o`, `walletdb_hybrid.o` and
+  `hybrid_consensus.o` on the previous class layout. The linked daemon
+  then contained two disagreeing `CWallet` layouts and `gethybridaddress`
+  crashed with `SIGSEGV` in `std::_Rb_tree_decrement`. The eight explicit
+  rules are replaced by one `obj/%.o: hs/%.cpp` pattern rule with the
+  same `.d` -> `.P` dependency generation as everything else, and
+  `neoscrypt.c` gained `-MMD` as well. The Qt build was never affected:
+  qmake generates header prerequisites for every object.
+- Signature-cache eviction is random again. Moving to an `unordered_set`
+  had replaced the `GetRandHash()` + `lower_bound()` selection with
+  `setValid.begin()`, which is bucket/iteration order and therefore
+  predictable to an attacker. The lookup stays O(1) and picks a uniformly
+  random position with `GetRand()` + `std::advance`, matching the orphan
+  map.
+- Coin control sorts Amount, Confirmations and Priority numerically
+  instead of comparing space-padded strings, which mis-ordered amounts
+  past their fixed pad width and truncated priority to `int64`. The real
+  value now rides in a `Qt::UserRole` role (`qlonglong` for amount and
+  confirmations, `double` for priority) and a
+  `CoinControlTreeWidgetItem::operator<` compares it.
+- The Qt GUI embeds the DejaVu font family in its resource file, registers
+  it at startup and routes the generic family names to it, so a static
+  build with no fontconfig still renders text when the binary is copied to
+  a host that has no fonts in the compile-time prefix directory;
+  `QT_QPA_FONTDIR` points at a system font directory when the caller has
+  not chosen one.
 - An interrupted or failed `RewriteWalletLMDB()` could disable LMDB while
-  `wallet.backend` still marked LMDB as authoritative, after which
-  `CDB("wallet.dat")` routed writes to Berkeley DB and committed data
+  `wallet.backend` still marked LMDB as authoritative, after which later
+  writes either failed or went to a stale environment and committed data
   disappeared on the next LMDB start. Every path that closes the live
   environment now either reopens a usable one or stops: a failed rename
   keeps and reopens `wallet/`, a failed install restores and reopens
@@ -86,10 +154,9 @@ Changes since v0.8.4.
   failure, so encryption cannot leave plaintext keys in the old copy.
 - A failed database read was treated as end-of-data by the wallet loaders,
   so a truncated wallet could finish loading silently. `CDBIterator` now
-  exposes `Error()`, both backends set it for failures other than
-  "not found", the Berkeley DB iterator copies its own key/value data
-  instead of reusing static buffers, and `CDBScan` provides a
-  backend-neutral scan handle that owns the read transaction and iterator.
+  exposes `Error()`, the LMDB iterator sets it for failures other than
+  "not found", and `CDBScan` provides a scan handle that owns the read
+  transaction and iterator.
   Wallet record iteration uses it; the chain index keeps its cursor reads
   but now distinguishes a failed cursor operation from end-of-data.
 - `AddToBlockIndex()` inserted a new `CBlockIndex` into `mapBlockIndex`
@@ -100,59 +167,39 @@ Changes since v0.8.4.
   links, and checks the genesis `WriteHashBestChain()` result.
 - A `blkindex.backend` marker that says `lmdb` no longer re-imports the
   migration-time `blkindex.dat` snapshot when the LMDB index is missing or
-  empty: startup fails instead, and a deliberate re-import requires removing
-  the marker.
-- The RPC HTTP server hardens response parsing and fixes a listener shutdown
-  hang / teardown race.
-- `CDataStream` bounds/length checks are tightened and non-canonical
-  `CompactSize` encodings are rejected.
-- Valgrind-reported memory defects and a debug lock-stack leak were fixed;
-  the signature-cache hasher now hashes the full `uint256`, and dump-time
-  parsing/validation was made portable and thread-safe (`gmtime_r`/`gmtime_s`,
-  strict `timegm` normalization).
+  empty: startup fails instead. The daemon never imports a legacy
+  `blkindex.dat`; recovery is from a backup or the archived converter.
 
 ### Changed
 
-- Version bumped to 0.9.0.
-
-- LMDB is now the production default for the wallet: `-walletbackend`
-  defaults to `lmdb` instead of `bdb`. An existing `wallet.dat` is copied
-  into `<datadir>/wallet/` on the first start, and startup prints
-  `Wallet backend: LMDB`. Berkeley DB remains available for compatibility
-  and recovery with `-walletbackend=bdb`; there is no implicit fallback
-  between the two backends. See `doc/lmdb.md`.
-- LMDB is now the production default for the chain index:
-  `-dbbackend` defaults to `lmdb` instead of `bdb`. An existing
-  `blkindex.dat` is copied into `<datadir>/blkindex/` on the first start,
-  and startup prints `Chain index backend: LMDB`. Berkeley DB remains
-  available for compatibility and recovery with `-dbbackend=bdb`; there is
-  no implicit fallback between the two backends.
-- The RPC console Information tab now reports the database library actually
-  selected instead of always showing the compiled Berkeley DB release. With
-  the default LMDB chain index and wallet it shows the LMDB version; a mixed
-  chain/wallet configuration shows both libraries.
-- Chain backend markers are now authoritative in both directions. A
-  `blkindex.backend` marker that says `bdb` refuses `-dbbackend=lmdb` even
-  when a stale `blkindex/` directory exists, matching the wallet behaviour;
-  a `lmdb` marker likewise refuses `-dbbackend=bdb`. Migration from
-  `blkindex.dat` now runs only when no marker exists at all.
-- The unused bundled `src/leveldb/` tree is gone. LMDB and Berkeley DB are
-  the only database backends, and no code or build rule references LevelDB.
+- LMDB is now the only runtime database backend. `-walletbackend` and
+  `-dbbackend` accept only `lmdb`; selecting `bdb` fails with the archived
+  converter guidance instead of falling back. There is no implicit fallback
+  and no on-startup import: a data directory that still depends on Berkeley DB
+  must be converted offline with the archived converter release. Startup
+  prints `Wallet backend: LMDB`. See `doc/lmdb.md`.
+- The RPC console Information tab now reports the LMDB library version used by
+  the running daemon and GUI; Berkeley DB is no longer compiled or selectable.
+- Backend markers are authoritative in both directions when present. A
+  `wallet.backend` / `blkindex.backend` marker that says `bdb` refuses startup
+  even when a leftover LMDB environment exists; a marker that says `lmdb`
+  turns a missing environment into an explicit data-loss error. Current builds
+  write only the wallet initialization marker.
+- The unused bundled `src/leveldb/` tree is gone. LMDB is the only database
+  backend, and no code or build rule references LevelDB.
 - `-lmdbmapsize` is parsed strictly instead of through `atoi64`:
   non-positive, unrepresentable and non-page-multiple values are rejected
   before conversion, and 32-bit builds are capped at 2048 MiB so a large
   request cannot wrap during the `size_t` conversion. The equivalent
   validation applies to the wallet map-size options.
 - Wallet flushing and backup now dispatch through `FlushWalletDB()` and
-  `BackupWalletDB()` in the database layer instead of branching on
-  `IsLMDBWalletEnabled()` inside `walletdb.cpp`. Wallet code no longer needs
-  to know which backend is underneath; Berkeley DB and LMDB keep their
-  existing on-disk behaviour. `FlushWalletDB()` now propagates LMDB sync
-  failures instead of reporting them as a successful flush.
-- The startup wallet salvage and verification pass is now selected by
-  `CheckWalletDatabaseAtStartup()` in the wallet persistence layer.
-  `init.cpp` handles the result but no longer checks whether the active
-  backend is LMDB or Berkeley DB.
+  `BackupWalletDB()` in the database layer instead of branching inside
+  `walletdb.cpp`. Wallet code no longer needs to know which operations sit
+  underneath. `FlushWalletDB()` now propagates LMDB sync failures instead of
+  reporting them as a successful flush.
+- Startup wallet verification is handled by `InitLMDBWalletDB()`, which
+  applies the same fail-closed marker and environment checks as the rest of
+  startup. There is no Berkeley DB branch and no on-startup salvage path.
 - LMDB now uses its strongest normal durability mode by default:
   `-lmdbnosync` defaults to `0`, so each commit fsyncs.  The previous
   default skipped the per-commit fsync to match Berkeley DB's
@@ -208,6 +255,34 @@ Changes since v0.8.4.
   or failed batch announces nothing. The import regression injects both a
   rejected middle block and a failed final commit to prove the in-memory
   rollback and the clean retry.
+- Version bumped to 0.9.0.
+- `boost::filesystem` is replaced by `std::filesystem` across util, db,
+  init, main, the RPC modules, the wallet, the hybrid module, the Qt GUI
+  and the tests, and `libboost_filesystem` is no longer linked.
+  `boost::filesystem::ifstream`/`ofstream` become plain `std::ifstream`/
+  `std::ofstream` (they accept a `std::filesystem::path` directly), and
+  the boost-only `fs::system_complete()` becomes `fs::absolute()`.
+- `boost::tuple`/`boost::make_tuple` become `std::tuple`/
+  `std::make_tuple` in the serialisation overloads, the `TxPriority`
+  mempool sorter, the signature-cache key and the walletdb accounting
+  keys. The wire and disk encoding is byte-identical, so existing wallet
+  databases remain readable.
+- The RPC server's `async_accept` completion handler is a plain lambda
+  instead of `boost::bind` plus an asio placeholder, and three dead
+  `boost/lexical_cast.hpp` includes are dropped (`rpcdump.cpp`,
+  `walletdb.cpp`, `rpcmain.cpp`). The Qt model `connect`/`disconnect`
+  pairs stay on `boost::bind` deliberately: Boost.Signals2 compares slots
+  for equality, which a lambda or `std::bind` cannot satisfy.
+- C++20 is pinned as `-std=gnu++20` in `Makefile.linux` and
+  `phoenixcoin-qt.pro`, matching `CMakeLists.txt`, instead of silently
+  following the compiler default. Release builds get
+  `-fstack-protector-strong` and `_FORTIFY_SOURCE=2` again; the daemon
+  and tests had been built with `-fno-stack-protector`.
+- The GUI requires Qt 6.8 or newer; Qt 4 and Qt 5 are no longer supported
+  and `phoenixcoin-qt.pro` rejects them instead of attempting a build.
+  Configure with `qmake6` (or a Qt 6 `qmake`).
+- `-march=native` is opt-in: release binaries are portable by default and
+  `make NATIVE=1` enables native CPU tuning, matching the Qt build.
 - `phoenixcoin.conf` is parsed without the Boost `program_options`
   internals. The wallet read the file through
   `boost::program_options::detail::config_file_iterator`, a Boost
@@ -241,32 +316,49 @@ Changes since v0.8.4.
   copying every element into a temporary. The three
   `BOOST_REVERSE_FOREACH` loops became explicit reverse-iterator loops,
   and `<boost/foreach.hpp>` is no longer included anywhere.
-- Remaining `boost::thread`/sync, sleep, `boost::bind`, `boost::shared_ptr`
-  and `boost::variant`/visitor usage in the touched code paths was migrated to
-  the standard equivalents (`std::thread`, `std::mutex`/`std::condition_variable`,
-  `std::this_thread`, `std::bind`, `std::shared_ptr`, `std::variant`/`std::visit`).
 
+### Performance
+
+- Release builds link with `-flto=auto -ffunction-sections
+  -fdata-sections` plus `-Wl,--gc-sections`, so validation, serialisation
+  and script code is inlined and specialised across translation units and
+  unreachable code is dropped (the stringop diagnostics LTO raises at link
+  time are silenced). Override with `make LTO=`; the Qt build uses the
+  same flags on ELF only.
+- `CTxMemPool::mapTx`, `mapNextTx`, `mapOrphanTransactions`,
+  `mapOrphanTransactionsByPrev`, `mapOrphanBlocks` and
+  `CNode::mapRequests` become `unordered_map`s, taking the hot
+  transaction-relay and block-reassembly lookups from O(log n) to O(1)
+  with a shared `uint256Hasher` (replacing `BlockHasher`) and a
+  `COutPointHasher`. Reference stability is preserved — `unordered_map`
+  is node-based — so `CInPoint`'s pointer into `mapTx` survives a rehash,
+  and the orphan eviction path now advances to a random position with
+  `std::advance` instead of using `std::map::lower_bound`.
+- `mapBlockIndex` becomes an `unordered_map` and the signature cache an
+  `unordered_set`, release builds are `-O3 -DNDEBUG`, and
+  `CKey::Verify()` no longer copies the public key on every call.
+  Serialisation and `json_spirit` stay NDEBUG- and warning-clean.
 
 ### Testing
 
-The Boost suite is at 185 test cases. The database work added two new
-suites, `kvdb_tests` (48 cases for the backend abstraction, Berkeley DB and
-LMDB environments, migration, backup/verification and runtime map growth)
-and `wallet_migration_tests` (20 cases for wallet migration semantics,
+The Boost suite is at 178 test cases. The database work added two new
+suites, `kvdb_tests` (37 cases for the database abstraction, LMDB
+environments, marker authority, backup/verification and runtime map growth)
+and `wallet_persistence_tests` (20 cases for wallet persistence semantics,
 encryption lifecycle, write-boundary atomicity and hybrid-key invariants).
 New coverage:
 
 - `kvdb_tests`: the backend-neutral interfaces, cursor/iterator error
-  reporting, LMDB environment handling and concurrency, BDB-to-LMDB chain
-  index and wallet migration, record verification, `backupwallet` staging
-  and restore, offline `checklmdb` verification, `getdbinfo` counters,
-  runtime map growth and its ceiling, fixed-map map-full handling, and
-  map-size parsing limits.
-- `wallet_migration_tests`: migration from Berkeley DB with key, label and
-  encryption-state equality, cross-backend parity, the staged hybrid-key
-  write path, `checkhybridkeys`, write-boundary rollback, explicit LMDB
-  rewrite failure injection, and ECDSA keypool refill rollback through the
-  staged `CStagedKey` path. Three `AddToWallet()` cases inject a failed
+  reporting, LMDB environment handling and concurrency, authoritative
+  backend markers and fail-closed startup, record verification,
+  `backupwallet` staging and restore, offline `checklmdb` verification,
+  `getdbinfo` counters, runtime map growth and its ceiling, fixed-map
+  map-full handling, and map-size parsing limits.
+- `wallet_persistence_tests`: LMDB wallet persistence with key, label and
+  encryption-state equality, the staged hybrid-key write path,
+  `checkhybridkeys`, write-boundary rollback, explicit LMDB rewrite failure
+  injection, and ECDSA keypool refill rollback through the staged
+  `CStagedKey` path. Three `AddToWallet()` cases inject a failed
   `orderposnext`/`tx` write, a failed update `tx` write or commit, a failed
   default-key rotation, and a transaction whose new `tx` record and
   spent-coin `tx` record must share one batch; a failure at either record or
@@ -294,6 +386,47 @@ New coverage:
   the ownership probe answering true while the signability probe and the
   materialised-ID lookup answer false, so nothing can reach
   `SelectCoinsMinConf()`/`SignSignature()`.
+- The two fixtures that pinned `MINE_NO` for a locked hybrid output now
+  expect `MINE_WATCH_ONLY`, and their comments follow the new
+  all-three-forms behaviour.
+- The DoS test measures elapsed time with `std::chrono::steady_clock`
+  instead of `boost::posix_time::microsec_clock`, which is monotonic and
+  the right clock for elapsed-time comparisons.
+
+### Removed
+
+- Berkeley DB has been removed from the entire source tree and standard build
+  environment. LMDB is the only runtime database, and no target installs or
+  links `libdb_cxx`. Startup no longer imports legacy databases. A legacy
+  `bdb` marker, or a `wallet.dat` / `blkindex.dat` without an LMDB
+  environment, fails explicitly and points at the archived converter; it is
+  never opened as an empty LMDB environment.
+- New data directories no longer create `blkindex.backend`; the chain-index
+  LMDB environment is the authority. The wallet's `wallet.backend`
+  initialization marker is still written after every successful open and
+  remains authoritative, as described above. Markers left by migration-window
+  builds and the archived converter are still read; a `bdb` or unknown marker
+  still fails closed, and an `lmdb` marker still turns a missing environment
+  into an explicit data-loss error instead of a fresh database.
+- The standalone converter source, the test-only BDB fixture, the converter
+  regression suites and the live migration-window documentation were removed
+  after the migration cycle. The historical migration guide in
+  `doc/archive/bdb-migration.md` and the separately archived converter release
+  remain available for users who still hold a pre-LMDB data directory.
+- The `BDB_INCLUDE_PATH`, `BDB_LIB_PATH` and `BDB_LIB_SUFFIX` build variables
+  and the converter/fixture build targets were removed from the Linux, macOS
+  and MinGW makefiles and the Qt project.
+- `-walletbackend=bdb` and `-dbbackend=bdb` now fail explicitly instead of
+  being silently ignored. They report that Berkeley DB support has been
+  removed, that the `phoenix-db-migrate` converter is no longer built or
+  shipped, and where the archived converter release and migration procedure
+  are documented. `-salvagewallet` is rejected for the same reason, and the
+  obsolete `-detachdb`, `-privdb`, `-dbcache` and `-dblogsize` options are
+  gone.
+- The daemon-side `MigrateToLMDB` / `MigrateWalletToLMDB` startup paths,
+  `CDBEnv`/`bitdb` and the BDB `CDB` implementation, including the
+  `bdb_kv` wrapper, are removed. The archived converter used `libdb_cxx` +
+  `liblmdb` only.
 
 ---
 
@@ -508,7 +641,6 @@ The Boost suite is at 115 test cases. New coverage:
   pinned.
 
 ---
-
 ## [0.8.2]
 
 Changes since v0.8.1.
@@ -727,7 +859,6 @@ suite passes all 105 cases. New coverage in this change:
   rule.
 
 ---
-
 ## [0.8.1]
 
 Changes since v0.8.0.
@@ -791,7 +922,6 @@ Boost suite passes all 90 cases. New coverage:
   serialization format is unchanged.
 
 ---
-
 ## [0.8.0]
 
 ### Added

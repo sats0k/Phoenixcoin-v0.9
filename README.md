@@ -326,8 +326,7 @@ Implemented functionality includes:
 * Bulk hybrid-key backup/restore via dump file (`dumphybridkeys` / `importhybridkeys`)
 
 Hybrid keys are persisted in the wallet database: the LMDB environment under
-`<datadir>/wallet/` by default, or `wallet.dat` when the Berkeley DB backend is
-selected with `-walletbackend=bdb`.
+`<datadir>/wallet/`.
 
 The wallet maintains the classical secp256k1 component together with the corresponding ML-DSA private key.
 
@@ -359,27 +358,31 @@ See [`SECURITY.md`](SECURITY.md) for the detailed cryptographic security model.
 
 # Database Backends
 
-The chain index and the wallet each use their own database backend. LMDB is
-the production default for both. Berkeley DB remains available for
-compatibility and recovery with `-dbbackend=bdb` / `-walletbackend=bdb`; there
-is no implicit fallback between the two backends.
+The chain index and the wallet both use LMDB. It is the only supported
+runtime backend; Berkeley DB support has been fully removed. There is no
+implicit fallback to a legacy database, and no part of the source tree or
+standard build environment links Berkeley DB.
 
-On the first LMDB start an existing `blkindex.dat` or `wallet.dat` is copied
-into its LMDB environment. The source file is left untouched, and a failed copy
-leaves no marker so the migration can be retried. Wallet migration verifies
-every copied record inside the transaction before committing; chain-index
-migration copies the records and commits them as one transaction. The selected
-backend is recorded in `blkindex.backend` / `wallet.backend`, printed at
-startup, and enforced: a marker for one backend refuses a start configured for
-the other.
+A data directory from the Berkeley DB era is refused with explicit guidance.
+Operators who still hold one must use the archived converter release described
+in [`doc/archive/bdb-migration.md`](doc/archive/bdb-migration.md) before
+starting the node. The converter was distributed separately during the
+migration window; the archived guide covers the backup, disk-space, downtime,
+verification and recovery procedure. Once converted, the LMDB environments are
+the ones the current daemon uses. A migration-era `blkindex.backend` marker, if
+present, is read only as legacy state; current builds do not create a
+chain-index marker. The wallet maintains `wallet.backend` containing `lmdb` as
+a durable initialization marker after every successful open, so a deleted
+`wallet/` directory is reported as data loss instead of being silently
+recreated.
 
 LMDB commits fsync by default (`-lmdbnosync=0`), the map grows automatically as
 it fills up to `-lmdbmaxmapsize` / `-lmdbmaxwalletsize`, and `backupwallet`
 writes a compacted, verified copy of the wallet environment. `getdbinfo`
 reports live backend and map statistics, while `-checklmdb` /
 `-checklmdbdeep` and the `checklmdb <path> [full]` RPC verify an offline
-environment such as a backup. See [`doc/lmdb.md`](doc/lmdb.md) for migration,
-options, backup, recovery and health diagnostics.
+environment such as a backup. See [`doc/lmdb.md`](doc/lmdb.md) for options,
+backup, recovery and health diagnostics.
 
 ---
 
@@ -457,8 +460,8 @@ The Quantum implementation currently uses:
 | OpenSSL EVP       | ML-DSA key/signature interface           |
 | OpenSSL providers | Cryptographic algorithm/provider support |
 | NeoScrypt         | Proof of work                            |
-| LMDB              | Default chain-index/wallet database      |
-| Berkeley DB       | Optional chain-index/wallet database     |
+| LMDB              | Chain-index/wallet database              |
+| Berkeley DB       | Not used; historical migration only      |
 
 ---
 
@@ -470,15 +473,19 @@ Minimum versions used by this development branch include:
 
 * **OpenSSL 3.5 or newer**
 * **Boost 1.89 or newer**
-* **LMDB and Berkeley DB C/C++ libraries** (both are linked; LMDB is the
-  default backend, Berkeley DB remains available for compatibility and
-  recovery)
+* **LMDB** (linked by the daemon, GUI and tests). Berkeley DB is not required
+  to build or run any part of the current tree; it is only needed if you build
+  the archived migration converter from historical sources.
 * **libsecp256k1** for the classical secp256k1 key operations
 * C++20-capable compiler (`-std=gnu++20` is pinned in `CMakeLists.txt`,
   `src/Makefile.linux` and `phoenixcoin-qt.pro`, so it does not depend on
   the compiler default)
-* **Qt 5 or newer** for the GUI (Qt4 reached end of life in 2015 and is no
-  longer supported; `qmake` refuses a Qt4 kit)
+* **Qt 6.8 or newer** for the GUI. Older Qt versions are rejected by
+  `phoenixcoin-qt.pro`; use `qmake6` (or a Qt6 `qmake`) to configure the GUI.
+
+The Windows Qt and MinGW build files do not hardcode dependency paths.  Pass
+the `BOOST_*`, `OPENSSL_*` and `MINIUPNPC_*` variables when configuring so the
+versions above are used instead of an older system copy.
 
 ---
 
@@ -487,7 +494,7 @@ Minimum versions used by this development branch include:
 A typical development build starts with:
 
 ```bash
-qmake
+qmake6
 make -j$(nproc)
 
 cd src
@@ -513,10 +520,9 @@ project applies LTO to ELF targets. Release builds also enable
 `-fstack-protector-strong` and `_FORTIFY_SOURCE=2`.
 
 `STATIC=1` links the static LMDB archive (`liblmdb.a`) instead of the shared
-library, matching the Berkeley DB, Boost and OpenSSL branches. For a
-non-default installation, `LMDB_INCLUDE_PATH`, `LMDB_LIB_PATH` and
-`LMDB_LIB_SUFFIX` select the include directory, library directory and filename
-suffix, as the existing Berkeley DB variables do.
+library, matching the Boost and OpenSSL branches. For a non-default
+installation, `LMDB_INCLUDE_PATH`, `LMDB_LIB_PATH` and `LMDB_LIB_SUFFIX` select
+the include directory, library directory and filename suffix.
 
 Before attempting to build or run Quantum, verify the installed OpenSSL version:
 
@@ -665,10 +671,12 @@ Testing has covered:
   round trip, atomic import under injected mid-transaction write failure,
   export-failure / no-overwrite / atomic-write guarantees, and explicit
   rejection of malformed import records
-* Berkeley DB to LMDB chain-index and wallet migration, including
-  byte-for-byte record copying, semantic wallet equality and cross-backend
-  parity
-* Wallet crash safety under `SIGKILL` at every migration, marker, write and
+* Historical migration-window coverage (retired with the converter): offline
+  Berkeley DB to LMDB chain-index and wallet conversion with byte-for-byte
+  record copying, semantic wallet equality, chain-tip preservation and
+  restartable installs; see
+  [`doc/archive/bdb-migration.md`](doc/archive/bdb-migration.md)
+* Wallet crash safety under `SIGKILL` at every marker, write and
   encryption-rewrite boundary
 * Verified LMDB backup/restore and offline structural verification
 * Wallet write-boundary, hybrid-key and keypool rollback atomicity,
@@ -676,9 +684,9 @@ Testing has covered:
   commits
 
 An automated unit-test suite covers these scenarios under
-`src/test/hybrid_multisig_tests.cpp` (33 test cases), `kvdb_tests.cpp` (48
-cases for the database backends and LMDB operations) and
-`wallet_migration_tests.cpp` (13 cases for migration semantics, atomicity and
+`src/test/hybrid_multisig_tests.cpp` (33 test cases), `kvdb_tests.cpp` (37
+cases for the database layer and LMDB operations) and
+`wallet_persistence_tests.cpp` (20 cases for persistence, atomicity and
 hybrid invariants), alongside the re-enabled legacy Boost suites (script,
 multisig, transaction, P2SH, miner, DoS). The full suite reports **178 test
 cases** and passes with no errors:
@@ -733,9 +741,8 @@ The hybrid post-quantum transaction layer is substantially implemented.
 * [x] Locked-wallet hybrid visibility: hybrid addresses, balances and all
       fully owned hybrid output forms are listed as watch-only while the
       wallet is encrypted, and stay non-spendable until unlocked
-* [x] LMDB as the default chain-index and wallet backend, with first-start
-      migration from Berkeley DB, authoritative backend markers and no
-      implicit fallback
+* [x] LMDB as the only chain-index and wallet backend, with archived converter
+      guidance for legacy Berkeley DB data and no implicit fallback
 * [x] Verified LMDB wallet backup/restore, offline `checklmdb` verification
       and live `getdbinfo` health diagnostics
 * [x] Automatic LMDB map growth and per-commit fsync by default
@@ -841,12 +848,12 @@ src/wallet.cpp
 
 Hybrid RPC integration is implemented through the wallet/RPC sources.
 
-Automated hybrid, database and migration tests are located under:
+Automated hybrid, database and persistence tests are located under:
 
 ```text
 src/test/hybrid_multisig_tests.cpp
 src/test/kvdb_tests.cpp
-src/test/wallet_migration_tests.cpp
+src/test/wallet_persistence_tests.cpp
 ```
 
 Full-daemon shell regression scripts for the hybrid key export/import file
@@ -859,16 +866,16 @@ src/test/regression_hybridkeys_file.sh
 src/test/regression_hybridkeys_malformed.sh
 src/test/regression_importhybridkey.sh
 src/test/regression_privkey_roundtrip.sh
-src/test/regression_lmdb_chain_migration.sh
+src/test/regression_lmdb_import_batch.sh
 src/test/regression_lmdb_wallet_backup.sh
 src/test/regression_lmdb_wallet_crash.sh
 src/test/regression_lmdb_wallet_e2e.sh
-src/test/regression_lmdb_wallet_migration.sh
-src/test/regression_lmdb_wallet_parity.sh
 ```
 
-The LMDB backend, migration, backup, recovery and diagnostics are documented
-in [`doc/lmdb.md`](doc/lmdb.md).
+The current LMDB backend, backup, recovery and diagnostics are documented in
+[`doc/lmdb.md`](doc/lmdb.md). Historical Berkeley DB migration and archived
+converter recovery are documented in
+[`doc/archive/bdb-migration.md`](doc/archive/bdb-migration.md).
 
 ---
 

@@ -14,7 +14,7 @@ The currently enabled test sources are:
 ```
 test_bitcoin.cpp
 hybrid_multisig_tests.cpp
-wallet_migration_tests.cpp
+wallet_persistence_tests.cpp
 accounting_tests.cpp
 allocator_tests.cpp
 base32_tests.cpp
@@ -37,6 +37,7 @@ sigopcount_tests.cpp
 transaction_tests.cpp
 uint160_tests.cpp
 uint256_tests.cpp
+unlockcontext_tests.cpp
 util_tests.cpp
 wallet_tests.cpp
 testutil.cpp
@@ -361,19 +362,24 @@ Run one specific test case, for example the P2SH spend test:
 A successful test run should report:
 
 ```
-Running 185 test cases...
+Running 178 test cases...
 
 *** No errors detected
 ```
 
-The full suite is 185 cases: `kvdb_tests` (48), `hybrid_multisig_tests`
-(33), `wallet_migration_tests` (20), `util_tests` (12) and the re-enabled
-legacy suites. `wallet_migration_tests.cpp` covers Berkeley DB to LMDB
-wallet migration, encryption-state equality, cross-backend parity,
-write-boundary rollback, explicit rewrite-failure handling and hybrid-key
-invariants; `kvdb_tests.cpp` covers the backend abstraction, cursor error
-reporting, LMDB environments, migration, verified backup/restore,
-`checklmdb`, `getdbinfo` and runtime map growth.
+The full suite is 178 cases: `kvdb_tests` (37), `hybrid_multisig_tests`
+(33), `wallet_persistence_tests` (20), `util_tests` (12),
+`unlockcontext_tests` (4) and the re-enabled legacy suites.
+`wallet_persistence_tests.cpp` covers LMDB wallet
+persistence, encryption-state equality, write-boundary rollback, explicit
+rewrite-failure handling and hybrid-key invariants; `kvdb_tests.cpp` covers
+the backend abstraction, cursor error reporting, LMDB environments,
+durable wallet markers and fail-closed startup, legacy marker authority,
+verified backup/restore, `checklmdb`, `getdbinfo`, map growth and corruption
+handling.
+`unlockcontext_tests.cpp` covers the Qt wallet unlock context: copying
+transfers the relock responsibility exactly once, and self-assignment leaves
+it intact.
 
 The hybrid message-key suite now also covers the `dumphybridkey` /
 `importhybridkey` round trip: a key exported as WIF + Base64-DER is
@@ -443,51 +449,47 @@ size comparison can notice.
 ## Wallet backend benchmark
 
 `test/wallet_perf.cpp` builds a separate `wallet_perf` executable for
-on-disk wallet backend measurements. It is not part of `test_phoenixcoin`
-because the Boost fixture uses an in-memory Berkeley DB environment, where
-timings and database sizes would not reflect a real wallet.
+on-disk LMDB wallet measurements. It is not part of `test_phoenixcoin`
+because the Boost fixture uses a throw-away temporary LMDB environment,
+where timings and database sizes would not reflect a real wallet.
 
 ```
 cd src
 make -j4 DYNAMIC=1 -f Makefile.linux wallet_perf
 ```
 
-Seed one realistic wallet, copy the seed once per backend so every run starts
-from the same records, then run the operations:
+Seed one realistic wallet, copy the seed so every run starts from the same
+records, then run the operations:
 
 ```
 ./wallet_perf seed /tmp/wallet-perf/seed --tx=10000 --keys=1000 --scripts=200
-cp -a /tmp/wallet-perf/seed /tmp/wallet-perf/bdb
 cp -a /tmp/wallet-perf/seed /tmp/wallet-perf/lmdb
-./wallet_perf bdb  /tmp/wallet-perf/bdb  --insert-tx=2000 --insert-keys=500 \
-    --lookup-ops=1000000 --disk-lookup-ops=5000 --record-ops=500 --keypool=100
 ./wallet_perf lmdb /tmp/wallet-perf/lmdb --insert-tx=2000 --insert-keys=500 \
     --lookup-ops=1000000 --disk-lookup-ops=5000 --record-ops=500 --keypool=100
 ```
 
-Each mode prints CSV rows (`backend,metric,value,unit,note`) for startup,
-migration, shutdown, insertion and lookup latency, keypool refill, the
-script/address operations that stand in for descriptors in this wallet
-format, and database size. Methodology and measured results are in
-`doc/lmdb.md`, "Wallet backend performance".
+Each run prints CSV rows (`backend,metric,value,unit,note`) for startup,
+shutdown, insertion and lookup latency, keypool refill, the script/address
+operations that stand in for descriptors in this wallet format, and
+database size. Methodology and measured results are in `doc/lmdb.md`,
+"Wallet backend performance".
 
 ## Wallet write atomicity tests
 
-`wallet_migration_tests` also contains twelve failure-injection tests that
+`wallet_persistence_tests` also contains twelve failure-injection tests that
 pin the wallet write transaction boundaries. They rely on the test-only
 hooks in `db.h` — `SetTestWalletWriteFailure(type, nSkip)`,
 `SetTestWalletCommitFailure(nSkip)`, `ClearTestWalletWriteFailures()` — which
 fail one matching LMDB wallet write or wallet commit. The skip count lets a
 test pass earlier writes or the pool-clearing transaction and fail a later
 record or the refill commit. The hooks are one-shot, inert until armed, and
-apply only to the LMDB wallet database (never Berkeley DB or the chain
-index).
+apply only to the LMDB wallet database, never the chain index.
 
 A separate one-shot hook, `SetTestChainCommitFailure()` in `db.h`, fails the
 next non-wallet LMDB transaction commit and aborts it. The import-batch
 regression arms it through `PHOENIX_TEST_FAIL_CHAIN_BATCH_COMMIT` to exercise
 `CChainImportBatch::Commit()`'s rollback path; it is inert until armed and
-never affects Berkeley DB or wallet transactions.
+never affects wallet transactions.
 
 - `wallet_atomic_write_boundaries` fails every existing wallet record write
   inside one explicit transaction (`WriteKey`'s `keymeta` and `key`,
@@ -610,10 +612,16 @@ either record.
 `RewriteWalletLMDB()`: moving the old environment aside, installing the
 compacted copy, restoring it, reopening it, or removing `wallet.old`.  They
 also arm `SetTestWalletRewriteAbort(true)` so the fatal path with no usable
-environment returns instead of exiting.  Each case requires `wallet.backend`
-to remain `lmdb`, `wallet.dat` not to appear as a Berkeley DB file, later
-writes to stay in LMDB, and a restart to repair the directory.
-`wallet_migration_tests/wallet_encryption_rewrite_failure_is_not_success`
+environment returns instead of exiting.  Each case requires that the
+`wallet.backend` marker stays present and says `lmdb`, `wallet.dat` does not
+appear on disk, later writes stay in LMDB, and a restart repairs the
+directory.
+`kvdb_tests/wallet_lmdb_marker_protects_wallet` covers the marker as a
+durable initialization record: a new data directory starts and writes
+`wallet.backend`; deleting `wallet/` afterwards makes startup fail without
+creating or accepting an empty replacement; and a markerless legacy wallet is
+adopted on a successful open and gains the marker.
+`wallet_persistence_tests/wallet_encryption_rewrite_failure_is_not_success`
 uses the same hooks to force a post-encryption rewrite failure.  It requires
 `EncryptWallet()` to report failure while plaintext bytes are still present
 in `wallet/data.mdb`, then verifies that a successful rewrite removes them
@@ -621,9 +629,9 @@ and the encrypted wallet still restarts, unlocks and signs.
 
 ## Hybrid-key invariant diagnostics
 
-`wallet_migration_tests` also drives the production checker
+`wallet_persistence_tests` also drives the production checker
 `CWallet::CheckHybridKeys()` (RPC `checkhybridkeys [deep]`). The shared
-`CheckHybridKeyInvariants` helper used by the migration, import and keypool
+`CheckHybridKeyInvariants` helper used by the persistence, import and keypool
 tests now calls it as well, so those paths exercise the same rule operators
 run.
 
@@ -672,32 +680,36 @@ malformed input.
 `kvdb_tests/wallet_lmdb_diagnostics` opens a temporary LMDB
 wallet through `InitLMDBWalletDBForTest`, calls
 `GetDBDiagnostics(chainDir, walletDir)` with explicit directories so the
-real datadir is never touched, and requires a healthy wallet with a matching
-`lmdb` marker and live counters.  A probe write must increase the entry
+real datadir is never touched, and requires a healthy wallet with no legacy
+backend marker and live counters.  A probe write must increase the entry
 count, and closing the environment must turn `opened_cleanly`,
 `environment_open`, `database_open` and `marker.matches_backend` false
 instead of reporting stale health.
 
 The RPC surface is `getdbinfo` (safe mode allowed and not wallet-locked),
 which returns a `chain` and `wallet` object with the same fields.  The
-`regression_lmdb_wallet_migration.sh` run asserts on a real daemon that the
-migrated wallet reports `active_backend == "lmdb"`, a matching marker,
-positive map/page counters, a nonzero entry count, `writer_active == false`,
-`read_only == false`, `nosync == false` and an empty `error`.  Field
-definitions and a sample result are in `doc/lmdb.md`, "Health diagnostics".
+`regression_lmdb_wallet_e2e.sh` and `regression_lmdb_wallet_backup.sh` runs
+assert on a real daemon that the wallet reports `active_backend == "lmdb"`, an
+`lmdb` initialization marker, positive map/page counters, a nonzero entry
+count, `writer_active == false`, `read_only == false`, `nosync == false` and an
+empty `error`.  Field definitions and a sample result are in `doc/lmdb.md`,
+"Health diagnostics".
 
 ## Shell regression scripts
 
 In addition to the Boost unit suite, this directory contains shell
 regression scripts that drive full `phoenixcoind` daemons end to end.
-They exercise the hybrid private-key export/import flows and the
-Berkeley DB to LMDB wallet and chain-index workflows that need a real
-wallet and database: migration, verified backup/restore, offline
-`checklmdb`, `SIGKILL` crash safety at each durability boundary, the full
-wallet lifecycle and cross-backend parity. Each script takes an optional
-path to a `phoenixcoind` binary (defaults to the freshly built
-`src/phoenixcoind`), prints a `PASS`/`FAIL` tally, and exits non-zero on
-any failure:
+They exercise the hybrid private-key export/import flows and the LMDB
+wallet and chain-index workflows that need a real wallet and database:
+verified backup/restore, offline `checklmdb`, `SIGKILL` crash safety at each
+durability boundary, the full wallet lifecycle and batched block import. Each
+script takes an optional path to a `phoenixcoind` binary (defaults to the
+freshly built `src/phoenixcoind`), prints a `PASS`/`FAIL` tally, and exits
+non-zero on any failure.
+
+The Berkeley DB converter and its regression suites were retired with the
+migration support; recovery with the archived converter is described in
+[`doc/archive/bdb-migration.md`](../../doc/archive/bdb-migration.md).
 
 - `regression_importhybridkey.sh` — an `importhybridkey`-imported hybrid
   key is readable (`dumphybridkey`) immediately and after a full daemon
@@ -724,17 +736,6 @@ any failure:
   too-few-fields lines, unparseable timestamps, timestamps with trailing
   garbage, and zero (epoch) timestamps each fail the import with a
   diagnostic in the debug log.
-- `regression_lmdb_chain_migration.sh` — full Berkeley DB to LMDB chain
-  index handoff: a daemon started with `-dbbackend=bdb` accepts real mainnet
-  blocks 1-2, the next start with the LMDB default (or explicit
-  `-dbbackend=lmdb`) migrates every block-index and transaction record and
-  writes the `blkindex.backend` marker, the LMDB daemon connects blocks 3-4
-  through the normal `submitblock` path, and two further restarts preserve
-  the tip, height, block bytes and transaction lookups. Raw record counts
-  are compared with `db_dump` and `mdb_dump` when those tools are installed;
-  otherwise those particular checks are skipped. The RPC port is allocated
-  dynamically, so concurrent runs do not collide, and can be pinned with
-  `PXC_REGTEST_PORT`.
 - `regression_lmdb_import_batch.sh` — `-loadblock` / `bootstrap.dat` bulk
   import on the LMDB chain index. A clean four-block file must commit as one
   batch and preserve the tip, block bytes and transaction lookups across a
@@ -752,12 +753,6 @@ any failure:
   the batch's final commit. The test then requires the in-memory tip and
   block index to return to genesis, the failed batch's entries to be absent
   after a restart, and a later clean import to reach the full four-block tip.
-- `regression_lmdb_wallet_migration.sh` — real Berkeley DB wallet to LMDB
-  handoff: `wallet.dat` stays byte-for-byte unchanged, every raw record is
-  copied, keys and labels survive, the migration runs once, an explicit BDB
-  start is refused while the marker says LMDB, `backupwallet` produces a
-  restorable environment, a failed migration leaves no marker so it can
-  be retried, and `getdbinfo` reports the migrated wallet as healthy.
 - `regression_lmdb_wallet_backup.sh` — the operational backup and restore
   workflow: an online `backupwallet` creates a compacted, verified copy with
   no `lock.mdb`; `-checklmdb`/`-checklmdbdeep` and the `checklmdb` RPC accept
@@ -765,50 +760,31 @@ any failure:
   `<destination>/wallet`; non-empty, regular-file and live-environment
   destinations are refused; truncated, zeroed and empty environments are
   rejected by both check forms; startup against a truncated live wallet exits
-  non-zero with an `LMDB wallet ... is incomplete` error and does not rewrite
-  the marker; and restoring the snapshot brings back the address and label
-  while discarding a post-backup address-book entry.  It also restarts after
-  the restore and signs with the restored and newly created keys.
-- `regression_lmdb_wallet_e2e.sh` — the full wallet lifecycle on real
-  daemons: populate a BDB wallet with imported keys, labels, watch-only and
-  multisig scripts, signed messages, keypool entries and hybrid keys; send
-  real hybrid-signed transactions; encrypt, restart and unlock the wallet;
-  migrate to LMDB and verify every key, label, transaction, signature,
-  hybrid key and keypool path; then use the migrated wallet normally with
-  new keys, labels, signatures and another hybrid-signed transaction before
-  a final restart. The fixed chain fragment includes blocks 5 and 6, whose
-  coinbases pay embedded WIFs. The test starts its daemons with
+  non-zero with an `LMDB wallet ... is incomplete` error and preserves the
+  existing `wallet.backend` marker; and restoring the snapshot brings back the
+  address and label while discarding a post-backup address-book entry.  It also
+  restarts after the restore and signs with the restored and newly created
+  keys.
+- `regression_lmdb_wallet_e2e.sh` — the full wallet lifecycle on a real
+  daemon: create an LMDB wallet and populate it with imported keys, labels,
+  watch-only and multisig scripts, signed messages, keypool entries and
+  hybrid keys; send real hybrid-signed transactions; encrypt, restart and
+  unlock the wallet; verify every key, label, transaction, signature, hybrid
+  key and keypool path after a restart; then use the wallet normally with new
+  keys, labels, signatures and another hybrid-signed transaction before a
+  final restart. The fixed chain fragment includes blocks 5 and 6, whose
+  coinbases pay embedded WIFs. The test starts its daemon with
   `PHOENIX_TEST_COINBASE_MATURITY=0` so those coinbases are spendable
   without mining 101 blocks; the `LoadBlockIndex` override is test-only,
   accepts only values from 0 to `BASE_MATURITY`, and is inert unless set.
 - `regression_lmdb_wallet_crash.sh` — `SIGKILL` crash safety for the LMDB
-  wallet, mirroring the chain-index validations.  A test-only hook
-  (`TestWalletCrashPoint`, armed by `PHOENIX_TEST_CRASH_FILE`) kills the
-  daemon at every durable boundary: during migration, around the
-  `wallet.backend` marker, around every per-record write and wallet
-  transaction, and around the encryption rewrite.  Each case requires the
-  restarted wallet to be either the pre-operation state or the fully
-  committed state, a partial migration to be discarded and re-run, a
-  committed environment without a marker to be adopted deterministically,
-  and `wallet.dat` to stay byte-for-byte unchanged.  Set `PXC_ONLY=<regex>`
-  to filter cases and `PXC_KEEP_WORK=1` to keep the temporary datadirs while
-  debugging.
-- `regression_lmdb_wallet_parity.sh` — logical backend parity, not raw
-  record counts: it stops a populated BDB wallet at a known state, copies
-  the datadir twice, migrates exactly one copy to LMDB, and then runs the
-  two wallets as independent daemons on separate ports.  At each checkpoint
-  it canonicalizes the whole wallet view (`dumpwallet`, `dumphybridkeys`,
-  transaction history, accounts, received-by tallies, address groupings,
-  unspent outputs, hybrid address book, balances, selected
-  `gettransaction` results) and requires the two sides to match.  It
-  compares full key material before encryption and structural state after
-  it, performs equivalent deterministic operations on both sides,
-  cross-verifies signatures between the backends, checks that the shared
-  hybrid pool allocates identically, grows the legacy keypool, and
-  re-compares after a restart.  The only discarded fields are timestamps
-  plus, in structural mode, txids, addresses, scripts/public keys, output
-  positions, and ECDSA-DER-dependent size/fee ratios.  `PXC_KEEP_WORK=1`
-  keeps both snapshots and per-checkpoint diffs.
+  wallet.  A test-only hook (`TestWalletCrashPoint`, armed by
+  `PHOENIX_TEST_CRASH_FILE`) kills the daemon at every durable boundary:
+  around every per-record write and wallet transaction, and around the
+  encryption rewrite.  Each case requires the restarted wallet to be either
+  the pre-operation state or the fully committed state.  Set
+  `PXC_ONLY=<regex>` to filter cases and `PXC_KEEP_WORK=1` to keep the
+  temporary datadirs while debugging.
 
 Run a single script with:
 
@@ -822,7 +798,7 @@ For CI or nightly jobs, the LMDB backup/restore path has dedicated targets:
 ```
 cd src
 make -f Makefile.linux check-lmdb-backup   # focused unit tests + backup/restore script
-make -f Makefile.linux nightly-lmdb        # adds the wallet and chain migration regressions
+make -f Makefile.linux nightly-lmdb        # adds the wallet lifecycle, crash and import regressions
 ```
 
 `check-lmdb-backup` is the restore test that should run whenever the wallet,

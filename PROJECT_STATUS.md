@@ -19,12 +19,12 @@ Implemented components include:
 - Hybrid multisignature support
 - OpenSSL ML-DSA-65 verification
 - Signature cache compatibility
-- Wallet import compatibility (`wallet.dat`, `importprivkey`)
+- Wallet key import (`importprivkey`); a pre-LMDB `wallet.dat` is not loaded directly and requires the archived converter described in [`doc/archive/bdb-migration.md`](doc/archive/bdb-migration.md)
 - Legacy transaction compatibility
 - Hybrid wallet key pool
 - Automatic hybrid change address support
 - Hybrid address book support
-- Hybrid key persistence in the wallet database (LMDB by default, Berkeley DB with `-walletbackend=bdb`)
+- Hybrid key persistence in the wallet database (LMDB)
 - Hybrid transaction creation and coin selection support
 - Hybrid multisig P2SH wallet spends
 - P2SH spends of single-key hybrid scripts (P2PH/P2HPKH redeem scripts)
@@ -50,9 +50,17 @@ Implemented components include:
   ECDSA key ID straight to its `CHybridKeyID`, so `IsMine()` resolves hybrid outputs in
   constant time instead of re-hashing the public key of every hybrid key the wallet holds
   (coin selection was O(outputs × hybrid keys) `Hash160` operations)
-- LMDB as the default chain-index and wallet backend, with first-start
-  migration from Berkeley DB, authoritative bidirectional backend markers,
-  verified wallet-record migration and no implicit fallback
+- LMDB as the only chain-index and wallet runtime backend, with a durable
+  wallet initialization marker and fail-closed startup: a Berkeley DB marker or
+  source is never silently opened as an empty LMDB environment, and deleting the
+  wallet environment is reported as data loss instead of creating an empty
+  replacement wallet
+- Berkeley DB fully removed from the source tree and standard build
+  environment: no target links `libdb_cxx`, and the converter source, test-only
+  fixture, converter regressions and live migration documentation were retired
+  after the migration cycle. The archived converter release and the historical
+  guide in `doc/archive/bdb-migration.md` remain available for users who still
+  hold a pre-LMDB data directory
 - Verified `backupwallet` (compacted copy with a full staged-record scan and
   entry-count comparison) plus offline `checklmdb` / `-checklmdb` structural
   verification and live `getdbinfo` health diagnostics
@@ -82,7 +90,7 @@ Testing on a fresh Quantum blockchain confirms that:
 
 ## Automated Test Suite
 
-`src/test/hybrid_multisig_tests.cpp` provides the hybrid unit/regression suite (33 test cases), `src/test/kvdb_tests.cpp` covers the database backends (48 cases) and `src/test/wallet_migration_tests.cpp` covers wallet migration and atomicity (13 cases) inside the full Boost suite, which reports **178 test cases** and passes with no errors (the legacy script/multisig/transaction/P2SH/miner/DoS suites are re-enabled alongside). Coverage:
+`src/test/hybrid_multisig_tests.cpp` provides the hybrid unit/regression suite (33 test cases), `src/test/kvdb_tests.cpp` covers the database layer (37 cases) and `src/test/wallet_persistence_tests.cpp` covers wallet persistence and atomicity (20 cases) inside the full Boost suite, which reports **178 test cases** and passes with no errors (the legacy script/multisig/transaction/P2SH/miner/DoS suites are re-enabled alongside). Coverage:
 
 - ML-DSA signer serialization edge cases (v1/v2 `FromSerialized*`), including regression coverage for `FromSerializedV2` rejecting valid provider-created keys
 - Hybrid-key disk-format tampering resistance (`FromLegacyDiskFormat` strict field guards on truncated/corrupted records)
@@ -115,15 +123,15 @@ Testing on a fresh Quantum blockchain confirms that:
 - Hybrid ECIES encrypt/decrypt round trip (wrong-key and tampered-ciphertext rejection, validating the `CHybridKey::GetCKey()` ECDH fix on `decryptmessage`)
 - Hybrid key export/import round trip (WIF + Base64-DER → re-parse, validate, wallet `LoadHybridKey` path, identity and signing reproduced)
 - `importhybridkey` atomicity: the ECDSA half, the hybrid record and the address label persist in one `CWalletDB` transaction; an injected mid-transaction write failure (`PHOENIX_TEST_FAIL_HYBRID_WRITE`) rolls everything back in memory and on disk across a restart, and the identical import can then be retried successfully
-- Hybrid-key invariant diagnostics (`wallet_hybrid_invariant_diagnostics_plaintext` / `_bad_records` / `_encrypted` in `wallet_migration_tests.cpp`): the production `CWallet::CheckHybridKeys()` accepts healthy plaintext and encrypted wallets before and after restart, reports a removed legacy ECDSA record, a retargeted hybrid record and an unparsable record, skips deep verification while an encrypted wallet is locked, and follows the plaintext-to-encrypted migration on unlock; the shared migration/import/keypool helper now runs the production checker too
+- Hybrid-key invariant diagnostics (`wallet_hybrid_invariant_diagnostics_plaintext` / `_bad_records` / `_encrypted` in `wallet_persistence_tests.cpp`): the production `CWallet::CheckHybridKeys()` accepts healthy plaintext and encrypted wallets before and after restart, reports a removed legacy ECDSA record, a retargeted hybrid record and an unparsable record, skips deep verification while an encrypted wallet is locked, and follows the plaintext-to-encrypted migration on unlock; the shared persistence/import/keypool helper now runs the production checker too
 - `signrawtransaction` diagnostics: per-input `errors` array (omitted when empty) with reasons including "Input not found or already spent", "Unable to sign input, no corresponding output for SIGHASH_SINGLE", "Unable to sign input", and "Unable to sign input, script does not satisfy". Tests cover missing prevout, no usable signing key, partial P2SH hybrid multisig, SIGHASH_SINGLE without a corresponding output, already fully signed (no errors), sequential 2-of-3 partial+merge, and hybrid 2-of-3 with no matching key; the `fSigned` derivation uses whether a signature was emitted rather than `VerifyScript()`'s return.
 - Malformed-`HYBS` matrix (every truncation prefix, bad magic/version, wrong ECDSA-pubkey length, ML-DSA pubkey/signature length fields at 0/1/short/long/`0xFFFF`, trailing bytes, 64 KiB zero buffers) asserting clean failure with no partially accepted/partially populated parser output
 - `CKey` copy/move lifetime (`key_copy_move_lifetime` in `key_tests.cpp`): refcounted-PKEY sharing across copies, move/swaps, self-assignments, and ECIES decrypts performed after the source keys were destroyed — the whole `decryptmessage` (`key = GetCKey()`) regression family
 - `CKey` copy/move under legacy transaction signing (`key_copy_move_legacy_signing` in `key_tests.cpp`): a keystore churning the signing key through every copy/move pathway drives `SignSignature` on P2PKH/P2PK outputs, asserting `VerifySignature`, serialization round-trip, and repeated-signing stability; it crashes (SIGSEGV) under the pre-fix shallow-copy CKey
 - `CKey` copy/move under hybrid transaction signing (`key_copy_move_hybrid_signing` in `hybrid_multisig_tests.cpp`): the same churn drives `SignHybridTx` on P2PH, P2HPKH, hybrid-multisig and P2SH-wrapped outputs; every scriptSig verifies, the ECDSA half is re-sign stable, and it crashes (SIGSEGV) under the pre-fix shallow-copy CKey. This test surfaced and pins a `SignHybridTx` append bug (the output scriptSig was filled incrementally, so re-signing accumulated stale signatures) — now cleared at the start of the call
-- `kvdb_tests`: backend-neutral interfaces and scans, cursor/iterator error reporting, LMDB environment handling, writer serialization and read-transaction threading, BDB-to-LMDB chain-index and wallet migration, migrated-record verification, `backupwallet` staging and restore refusals, offline `checklmdb` verification, `getdbinfo` counters, runtime map growth and ceilings, fixed-map map-full handling, and strict map-size parsing limits
-- `wallet_migration_tests`: Berkeley DB to LMDB wallet migration with key, label and encryption-state equality, cross-backend logical parity, the encrypted lifecycle across migration and restart, wallet write-boundary rollback, explicit LMDB rewrite-failure handling with no Berkeley DB fallback, hybrid-key invariants, and ECDSA/hybrid keypool refill rollback through the staged-key path
-- Full-daemon regressions for LMDB wallet crash safety under `SIGKILL` at every migration, marker, write and encryption-rewrite boundary, and for verified backup/restore and `checklmdb` on real environments
+- `kvdb_tests`: backend-neutral interfaces and scans, cursor/iterator error reporting, LMDB environment handling, writer serialization and read-transaction threading, durable wallet markers and fail-closed startup when the wallet environment is deleted, marker authority, record verification, `backupwallet` staging and restore refusals, offline `checklmdb` verification, `getdbinfo` counters, runtime map growth and ceilings, fixed-map map-full handling, and strict map-size parsing limits
+- `wallet_persistence_tests`: LMDB wallet persistence with key, label and encryption-state equality, the encrypted lifecycle across restarts, wallet write-boundary rollback, explicit LMDB rewrite-failure handling, hybrid-key invariants, and ECDSA/hybrid keypool refill rollback through the staged-key path
+- Full-daemon regressions for LMDB wallet crash safety under `SIGKILL` at every write and encryption-rewrite boundary, and for verified backup/restore and `checklmdb` on real environments
 
 Build and run with:
 
@@ -135,7 +143,7 @@ make -j$(nproc) DYNAMIC=1 -f Makefile.linux test_phoenixcoin
 
 Four libFuzzer targets (`fuzz_MLDSASigner_deserialize`, `fuzz_encrypted_keys`, `fuzz_hybrid_verify`, `fuzz_hybrid_message_parse`) build and run cleanly under Clang with ASan/UBSan; `fuzz_hybrid_message_parse` fuzzes the pure v1 `HYBS` parser extracted into `src/hs/hybrid_message.{h,cpp}`. See `fuzzREADME.md` at the repository root.
 
-Twelve shell regression scripts under `src/test/` drive full daemons end to end. Six exercise the exported-private-key flows (import persistence, cross-node legacy/hybrid round trips, atomic import under injected write failure, bulk file export/import plus its failure modes, and malformed-record rejection); six cover the LMDB database workflows (Berkeley DB to LMDB chain-index and wallet migration, verified wallet backup/restore and offline `checklmdb`, `SIGKILL` crash safety at every durability boundary, the full wallet lifecycle across migration, and cross-backend logical parity). Each runs as `src/test/<script> [path-to-phoenixcoind]` and reports a `PASS`/`FAIL` tally.
+Ten shell regression scripts under `src/test/` drive full daemons end to end. Six exercise the exported-private-key flows (import persistence, cross-node legacy/hybrid round trips, atomic import under injected write failure, bulk file export/import plus its failure modes, and malformed-record rejection); four cover the LMDB database workflows (verified wallet backup/restore and offline `checklmdb`, `SIGKILL` crash safety at every durability boundary, the full wallet lifecycle, and batched block import). Each runs as `src/test/<script> [path-to-phoenixcoind]` and reports a `PASS`/`FAIL` tally.
 
 ## Consensus
 
@@ -187,7 +195,7 @@ These items are wallet improvements only and do not affect consensus.
 
 ## Next Phase
 
-Automated testing is complete: the Boost unit suite passes all 178 test cases with no errors, including the `kvdb_tests` and `wallet_migration_tests` database/migration suites, the daemon-level regression scripts (export/import, atomicity, malformed input, LMDB migration, backup/restore, crash safety and parity) pass end to end, and the four libFuzzer targets build and run cleanly under Clang with AddressSanitizer/UBSan, including fuzzing of the isolated v1 `HYBS` container parser.
+Automated testing is complete: the Boost unit suite passes all 178 test cases with no errors, including the `kvdb_tests` and `wallet_persistence_tests` database/persistence suites, the daemon-level regression scripts (export/import, atomicity, malformed input, backup/restore, crash safety and batched block import) pass end to end, and the four libFuzzer targets build and run cleanly under Clang with AddressSanitizer/UBSan, including fuzzing of the isolated v1 `HYBS` container parser.
 
 Remaining work focuses on:
 

@@ -12,7 +12,6 @@
 
 #include <openssl/crypto.h>  /* for SSLEAY_VERSION */
 #include <boost/version.hpp>  /* for BOOST_VERSION */
-#include <db_cxx.h>  /* for DbEnv::version() */
 #include <lmdb.h>  /* for MDB_VERSION_STRING */
 
 #ifndef Q_MOC_RUN
@@ -93,7 +92,7 @@ bool parseCommandLine(std::vector<std::string> &args, const std::string &strComm
         STATE_ESCAPE_DOUBLEQUOTED
     } state = STATE_EATING_SPACES;
     std::string curarg;
-    foreach(char ch, strCommand)
+    for(char ch : strCommand)
     {
         switch(state)
         {
@@ -275,7 +274,7 @@ bool RPCConsole::eventFilter(QObject* obj, QEvent *event)
         case Qt::Key_PageDown:
             if(obj == ui->lineEdit)
             {
-                QApplication::postEvent(ui->messagesWidget, new QKeyEvent(*keyevt));
+                QApplication::postEvent(ui->messagesWidget, keyevt->clone());
                 return true;
             }
             break;
@@ -288,7 +287,7 @@ bool RPCConsole::eventFilter(QObject* obj, QEvent *event)
                   ((mod & Qt::ShiftModifier) && key == Qt::Key_Insert)))
             {
                 ui->lineEdit->setFocus();
-                QApplication::postEvent(ui->lineEdit, new QKeyEvent(*keyevt));
+                QApplication::postEvent(ui->lineEdit, keyevt->clone());
                 return true;
             }
         }
@@ -566,19 +565,7 @@ QString RPCConsole::FormatBytes(quint64 nBytes) {
 
 void RPCConsole::updateDatabaseVersion()
 {
-    const bool fLMDBChain = GetConfiguredDBBackend() == DB_BACKEND_LMDB;
-    const bool fLMDBWallet = GetConfiguredWalletBackend() == DB_BACKEND_LMDB;
-
-    QString strVersion;
-    if (fLMDBChain || fLMDBWallet)
-        strVersion = QString::fromUtf8(MDB_VERSION_STRING);
-    if (!fLMDBChain || !fLMDBWallet)
-    {
-        if (!strVersion.isEmpty())
-            strVersion += QString::fromUtf8(" / ");
-        strVersion += QString::fromUtf8(DbEnv::version(0, 0, 0));
-    }
-    ui->versionDB->setText(strVersion);
+    ui->versionDB->setText(QString::fromUtf8(MDB_VERSION_STRING));
 }
 
 void RPCConsole::setTrafficGraphRange(int nMinutes) {

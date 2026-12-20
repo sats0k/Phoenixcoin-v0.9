@@ -41,10 +41,6 @@ BOOST_LIB_SUFFIX =
 BOOST_INCLUDE_PATH =
 BOOST_LIB_PATH =
 
-BDB_LIB_SUFFIX =
-BDB_INCLUDE_PATH =
-BDB_LIB_PATH =
-
 LMDB_LIB_SUFFIX =
 LMDB_INCLUDE_PATH =
 LMDB_LIB_PATH =
@@ -58,18 +54,17 @@ DEFS = -DBOOST_SPIRIT_THREADSAFE
 TESTDEFS = -DTEST_DATA_DIR=$(abspath test/data)
 
 INCS = $(addprefix -I,$(CURDIR) $(CURDIR)/obj \
-$(BOOST_INCLUDE_PATH) $(BDB_INCLUDE_PATH) $(LMDB_INCLUDE_PATH) \
+$(BOOST_INCLUDE_PATH) $(LMDB_INCLUDE_PATH) \
 $(OPENSSL_INCLUDE_PATH))
 
 LIBS = -L$(DEPSDIR)/lib \
-$(addprefix -L,$(BOOST_LIB_PATH) $(BDB_LIB_PATH) $(LMDB_LIB_PATH) \
+$(addprefix -L,$(BOOST_LIB_PATH) $(LMDB_LIB_PATH) \
 $(OPENSSL_LIB_PATH))
 
 ifdef DYNAMIC
 LIBS += \
     -l:libboost_thread.so$(BOOST_LIB_SUFFIX) \
     -l:libboost_chrono.so$(BOOST_LIB_SUFFIX) \
-    -l:libdb_cxx.so$(BDB_LIB_SUFFIX) \
     -l:liblmdb.so$(LMDB_LIB_SUFFIX) \
     -l:libssl.so$(OPENSSL_LIB_SUFFIX) \
     -l:libcrypto.so$(OPENSSL_LIB_SUFFIX)
@@ -79,7 +74,6 @@ else ifdef STATIC
 LIBS += \
     -l:libboost_thread$(BOOST_LIB_SUFFIX).a \
     -l:libboost_chrono$(BOOST_LIB_SUFFIX).a \
-    -l:libdb_cxx$(BDB_LIB_SUFFIX).a \
     -l:liblmdb$(LMDB_LIB_SUFFIX).a \
     -l:libssl$(OPENSSL_LIB_SUFFIX).a \
     -l:libcrypto$(OPENSSL_LIB_SUFFIX).a
@@ -88,7 +82,6 @@ else
 LIBS += \
     -lboost_thread$(BOOST_LIB_SUFFIX) \
     -lboost_chrono$(BOOST_LIB_SUFFIX) \
-    -ldb_cxx$(BDB_LIB_SUFFIX) \
     -l:liblmdb.so$(LMDB_LIB_SUFFIX) \
     -lssl$(OPENSSL_LIB_SUFFIX) \
     -lcrypto$(OPENSSL_LIB_SUFFIX)
@@ -143,7 +136,6 @@ OBJS = \
     obj/wallet.o \
     obj/walletdb.o \
     obj/lmdbdb.o \
-    obj/bdb_kv.o \
     obj/lmdb_kv.o \
     obj/hybrid_signer.o \
     obj/hybrid_verify.o \
@@ -227,10 +219,11 @@ TESTOBJS := \
     obj-test/transaction_tests.o \
     obj-test/uint160_tests.o \
     obj-test/uint256_tests.o \
+    obj-test/unlockcontext_tests.o \
     obj-test/util_tests.o \
     obj-test/testutil.o \
     obj-test/test_main.o \
-    obj-test/wallet_migration_tests.o \
+    obj-test/wallet_persistence_tests.o \
     obj-test/wallet_tests.o
 
 obj-test/%.o: test/%.cpp
@@ -247,21 +240,36 @@ test_phoenixcoin: $(TESTOBJS) $(filter-out obj/init.o,$(OBJS:obj/%=obj/%))
 # backupwallet on a live node, offline verification, destination refusals,
 # rejection of copied/truncated environments, fail-closed startup, and a
 # point-in-time restore on a real daemon.
-.PHONY: check-lmdb-backup nightly-lmdb
+.PHONY: check-lmdb check-lmdb-backup nightly-lmdb
+
+# Full LMDB-only Boost suite.  The unit tests cover persistence, encryption,
+# hybrid keys, keypool, atomic write/commit rollback, backup/restore, startup
+# refusals, map growth and corruption handling against temporary environments.
+check-lmdb:
+	@$(MAKE) -f Makefile.linux $(if $(DYNAMIC)$(STATIC),,DYNAMIC=1) test_phoenixcoin
+	./test_phoenixcoin --report_level=short
+
 check-lmdb-backup:
 	@$(MAKE) -f Makefile.linux $(if $(DYNAMIC)$(STATIC),,DYNAMIC=1) phoenixcoind test_phoenixcoin
 	./test_phoenixcoin --run_test=kvdb_tests/lmdb_environment_verify:kvdb_tests/wallet_lmdb_backup
 	./test/regression_lmdb_wallet_backup.sh ./phoenixcoind
 
-# Longer-running LMDB regression set for CI/nightly jobs.  The backup restore
-# test runs first because it exercises the recovery path operators rely on.
-nightly-lmdb: check-lmdb-backup
-	./test/regression_lmdb_wallet_migration.sh ./phoenixcoind
-	./test/regression_lmdb_chain_migration.sh ./phoenixcoind
+# Longer-running LMDB regression set for CI/nightly jobs.  The full unit suite
+# covers the backend guarantees; the backup restore tests run next because they
+# exercise the recovery paths operators rely on.  Invoke the checks
+# sequentially from the recipe instead of listing them as prerequisites: each
+# one builds and links the same binaries, so under -j they would race and fail
+# with "Text file busy" while one make tried to run a binary another was
+# writing.
+nightly-lmdb:
+	@$(MAKE) -f Makefile.linux check-lmdb
+	@$(MAKE) -f Makefile.linux check-lmdb-backup
+	./test/regression_lmdb_wallet_e2e.sh ./phoenixcoind
+	./test/regression_lmdb_wallet_crash.sh ./phoenixcoind
 	./test/regression_lmdb_import_batch.sh ./phoenixcoind
 
 # On-disk wallet backend benchmark.  Kept separate from the Boost suite so the
-# default tests keep using the in-memory mock Berkeley DB environment.
+# default tests keep using the fast temporary LMDB environment.
 wallet_perf: obj-test/wallet_perf.o $(filter-out obj/init.o,$(OBJS:obj/%=obj/%))
 	$(LD) $(LDFLAGS) -o $@ $^ $(LIBS)
 
