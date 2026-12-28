@@ -311,18 +311,22 @@ Value listaddressgroupings(const Array &/*params*/, bool fHelp) {
 
     Array jsonGroupings;
     map<CTxDestination, int64> balances = pwalletMain->GetAddressBalances();
-    for (set<CTxDestination> grouping : pwalletMain->GetAddressGroupings())
+    const set< set<CTxDestination> > groupings = pwalletMain->GetAddressGroupings();
+    for (const set<CTxDestination>& grouping : groupings)
     {
         Array jsonGrouping;
-        for (CTxDestination address : grouping)
+        for (const CTxDestination& address : grouping)
         {
             Array addressInfo;
-            addressInfo.push_back(CCoinAddress(address).ToString());
+            const CCoinAddress coinAddress(address);
+            addressInfo.push_back(coinAddress.ToString());
             addressInfo.push_back(ValueFromAmount(balances[address]));
             {
                 LOCK(pwalletMain->cs_wallet);
-                if(pwalletMain->mapAddressBook.find(CCoinAddress(address).Get()) != pwalletMain->mapAddressBook.end())
-                  addressInfo.push_back(pwalletMain->mapAddressBook.find(CCoinAddress(address).Get())->second);
+                map<CTxDestination, std::string>::const_iterator mi =
+                    pwalletMain->mapAddressBook.find(coinAddress.Get());
+                if (mi != pwalletMain->mapAddressBook.end())
+                    addressInfo.push_back(mi->second);
             }
             jsonGrouping.push_back(addressInfo);
         }

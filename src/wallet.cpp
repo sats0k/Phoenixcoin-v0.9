@@ -2654,9 +2654,9 @@ std::map<CTxDestination, int64> CWallet::GetAddressBalances()
 
     {
         LOCK(cs_wallet);
-        for (PAIRTYPE(uint256, CWalletTx) walletEntry : mapWallet)
+        for (const auto& walletEntry : mapWallet)
         {
-            CWalletTx *pcoin = &walletEntry.second;
+            const CWalletTx *pcoin = &walletEntry.second;
 
             if (!pcoin->IsFinal() || !pcoin->IsConfirmed())
                 continue;
@@ -2677,9 +2677,6 @@ std::map<CTxDestination, int64> CWallet::GetAddressBalances()
                     continue;
 
                 int64 n = pcoin->IsSpent(i) ? 0 : pcoin->vout[i].nValue;
-
-                if (!balances.count(addr))
-                    balances[addr] = 0;
                 balances[addr] += n;
             }
         }
@@ -2693,65 +2690,68 @@ set< set<CTxDestination> > CWallet::GetAddressGroupings()
     set< set<CTxDestination> > groupings;
     set<CTxDestination> grouping;
 
-    for (PAIRTYPE(uint256, CWalletTx) walletEntry : mapWallet)
     {
-        CWalletTx *pcoin = &walletEntry.second;
-
-        if (pcoin->vin.size() > 0 && IsMine(pcoin->vin[0]))
+        LOCK(cs_wallet);
+        for (const auto& walletEntry : mapWallet)
         {
-            // group all input addresses with each other
-            for (CTxIn txin : pcoin->vin)
-            {
-                CTxDestination address;
-                map<uint256, CWalletTx>::const_iterator mi =
-                    mapWallet.find(txin.prevout.hash);
-                if (mi == mapWallet.end() ||
-                    txin.prevout.n >= mi->second.vout.size())
-                    continue;
-                if(!ExtractDestination(mi->second.vout[txin.prevout.n].scriptPubKey, address))
-                    continue;
-                grouping.insert(address);
-            }
+            const CWalletTx *pcoin = &walletEntry.second;
 
-            // group change with input addresses
-            for (unsigned int i = 0; i < pcoin->vout.size(); i++)
-                if (pcoin->IsChange(i))
+            if (pcoin->vin.size() > 0 && IsMine(pcoin->vin[0]))
+            {
+                // group all input addresses with each other
+                for (const CTxIn& txin : pcoin->vin)
                 {
-                    CTxDestination txoutAddr;
-                    if(!ExtractDestination(pcoin->vout[i].scriptPubKey, txoutAddr))
+                    CTxDestination address;
+                    map<uint256, CWalletTx>::const_iterator mi =
+                        mapWallet.find(txin.prevout.hash);
+                    if (mi == mapWallet.end() ||
+                        txin.prevout.n >= mi->second.vout.size())
                         continue;
-                    grouping.insert(txoutAddr);
+                    if(!ExtractDestination(mi->second.vout[txin.prevout.n].scriptPubKey, address))
+                        continue;
+                    grouping.insert(address);
                 }
-            groupings.insert(grouping);
-            grouping.clear();
-        }
 
-        // group lone addrs by themselves
-        for (unsigned int i = 0; i < pcoin->vout.size(); i++)
-            if (IsMine(pcoin->vout[i]))
-            {
-                CTxDestination address;
-                if(!ExtractDestination(pcoin->vout[i].scriptPubKey, address))
-                    continue;
-                grouping.insert(address);
+                // group change with input addresses
+                for (unsigned int i = 0; i < pcoin->vout.size(); i++)
+                    if (pcoin->IsChange(i))
+                    {
+                        CTxDestination txoutAddr;
+                        if(!ExtractDestination(pcoin->vout[i].scriptPubKey, txoutAddr))
+                            continue;
+                        grouping.insert(txoutAddr);
+                    }
                 groupings.insert(grouping);
                 grouping.clear();
             }
+
+            // group lone addrs by themselves
+            for (unsigned int i = 0; i < pcoin->vout.size(); i++)
+                if (IsMine(pcoin->vout[i]))
+                {
+                    CTxDestination address;
+                    if(!ExtractDestination(pcoin->vout[i].scriptPubKey, address))
+                        continue;
+                    grouping.insert(address);
+                    groupings.insert(grouping);
+                    grouping.clear();
+                }
+        }
     }
 
     set< set<CTxDestination>* > uniqueGroupings; // a set of pointers to groups of addresses
     map< CTxDestination, set<CTxDestination>* > setmap;  // map addresses to the unique group containing it
-    for (set<CTxDestination> grouping : groupings)
+    for (const set<CTxDestination>& groupingSet : groupings)
     {
         // make a set of all the groups hit by this new group
         set< set<CTxDestination>* > hits;
         map< CTxDestination, set<CTxDestination>* >::iterator it;
-        for (CTxDestination address : grouping)
+        for (const CTxDestination& address : groupingSet)
             if ((it = setmap.find(address)) != setmap.end())
                 hits.insert((*it).second);
 
         // merge all hit groups into a new single group and delete old groups
-        set<CTxDestination>* merged = new set<CTxDestination>(grouping);
+        set<CTxDestination>* merged = new set<CTxDestination>(groupingSet);
         for (set<CTxDestination>* hit : hits)
         {
             merged->insert(hit->begin(), hit->end());
@@ -2761,7 +2761,7 @@ set< set<CTxDestination> > CWallet::GetAddressGroupings()
         uniqueGroupings.insert(merged);
 
         // update setmap
-        for (CTxDestination element : *merged)
+        for (const CTxDestination& element : *merged)
             setmap[element] = merged;
     }
 
