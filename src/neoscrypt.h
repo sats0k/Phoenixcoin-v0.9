@@ -5,6 +5,13 @@ extern "C" {
 void neoscrypt(const unsigned char *password, unsigned char *output,
   unsigned int profile);
 
+#ifdef NEOSCRYPT_SHA256
+void neoscrypt_pbkdf2_sha256(const unsigned char *password,
+  unsigned int password_len, const unsigned char *salt,
+  unsigned int salt_len, unsigned int N, unsigned char *output,
+  unsigned int output_len);
+#endif
+
 void neoscrypt_blake2s(const void *input, const unsigned int input_size,
   const void *key, const unsigned char key_size,
   void *output, const unsigned char output_size);
