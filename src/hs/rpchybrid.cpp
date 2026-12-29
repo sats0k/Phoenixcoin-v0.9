@@ -917,9 +917,11 @@ bool ImportHybridKeysFile(CWallet* pwallet, const std::string& strSrc,
                (pindex->nTime > (nTimeBegin - 7200)))
             pindex = pindex->pprev;
 
-        printf("Rescanning last %i blocks\n",
-               pindexBest->nHeight - pindex->nHeight + 1);
-        pwallet->ScanForWalletTransactions(pindex);
+        if (pindex) {
+            printf("Rescanning last %i blocks\n",
+                   pindexBest->nHeight - pindex->nHeight + 1);
+            pwallet->ScanForWalletTransactions(pindex);
+        }
         pwallet->ReacceptWalletTransactions();
         pwallet->MarkDirty();
     }
