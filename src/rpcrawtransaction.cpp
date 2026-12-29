@@ -527,6 +527,8 @@ Value signrawtransaction(const Array &params, bool fHelp) {
         // ... and merge in other signatures:
         for (const CTransaction& txv : txVariants)
         {
+            if (i >= txv.vin.size())
+                continue;
             txin.scriptSig = CombineSignatures(prevPubKey, mergedTx, i, txin.scriptSig, txv.vin[i].scriptSig);
         }
         if (!VerifyScript(txin.scriptSig, prevPubKey, mergedTx, i, true, 0))

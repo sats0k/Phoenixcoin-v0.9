@@ -269,6 +269,42 @@ BOOST_AUTO_TEST_CASE(rpc_signrawtransaction_no_signing_key)
     BOOST_CHECK_EQUAL(reason, "Unable to sign input");
 }
 
+BOOST_AUTO_TEST_CASE(rpc_signrawtransaction_variant_fewer_inputs)
+{
+    // Concatenated variants may have fewer inputs than txVariants[0]. The merge
+    // loop must skip the missing indices instead of indexing past txv.vin.
+    uint256 fundingHash;
+    CTransaction spend;
+    MakeSpend(fundingHash, spend, 1);
+    spend.vin.resize(2);
+    spend.vin[1].prevout.hash = TestHash(0xbb);
+    spend.vin[1].prevout.n = 0;
+
+    CKey own = TestKey();
+    CScript spk = P2PKScript(own);
+    Array prevtxs;
+    prevtxs.push_back(PrevOutEntry(spend.vin[0].prevout.hash, 0, spk));
+    prevtxs.push_back(PrevOutEntry(spend.vin[1].prevout.hash, 0, spk));
+    Array keys;
+    keys.push_back(TestPrivKey(own));
+
+    CTransaction oneInputVariant;
+    oneInputVariant.vin.resize(1);
+    oneInputVariant.vin[0] = spend.vin[0];
+
+    CTransaction noInputVariant;
+
+    CDataStream ssData(SER_NETWORK, PROTOCOL_VERSION);
+    ssData << spend << oneInputVariant << noInputVariant;
+
+    Value result;
+    BOOST_CHECK_NO_THROW(result =
+        CallSignRawHex(HexStr(ssData.begin(), ssData.end()), prevtxs, keys, nullptr));
+    const Value* complete = Member(result.get_obj(), "complete");
+    BOOST_REQUIRE(complete != nullptr);
+    BOOST_CHECK(complete->get_bool());
+}
+
 BOOST_AUTO_TEST_CASE(rpc_signrawtransaction_partial_multisig)
 {
     // Bare multisig discards partial signatures, so the 2-of-3 that still says
