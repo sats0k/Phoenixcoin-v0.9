@@ -33,7 +33,7 @@ size_t AlignDown(size_t nValue, size_t nAlignment)
 CLMDBEnv::CLMDBEnv()
     : env(nullptr), strMapSizeFlag("-lmdbmapsize"), fWriterActive(false),
       fNoSync(false), fReadOnly(false), fAutoGrow(true), nMaxMapSize(0),
-      nActiveTxns(0), fResizePending(false)
+      nActiveTxns(0), fResizePending(false), fClosing(false)
 {
 }
 
@@ -46,6 +46,8 @@ bool CLMDBEnv::Open(const std::string &path, bool fCreate, size_t nMapSize,
                     bool fNoSync, const std::string &strMapSizeFlag,
                     bool fReadOnly, size_t nMaxMapSize, bool fAutoGrow)
 {
+    // Lock order matches GrowMap() and Close(): mutexTxns before mutexEnv.
+    std::lock_guard<std::mutex> txnsLock(mutexTxns);
     std::lock_guard<std::mutex> lock(mutexEnv);
     if (env)
         return strPath == path;
@@ -157,6 +159,8 @@ bool CLMDBEnv::Open(const std::string &path, bool fCreate, size_t nMapSize,
     this->fNoSync = fNoSync;
     this->fReadOnly = fReadOnly;
     this->strMapSizeFlag = strMapSizeFlag;
+    fClosing = false;
+    cvTxns.notify_all();
     return true;
 }
 
@@ -390,11 +394,14 @@ bool VerifyLMDBEnvironment(const std::string &path, bool fFullScan,
     return true;
 }
 
-void CLMDBEnv::AcquireTransactionLease()
+bool CLMDBEnv::AcquireTransactionLease()
 {
     std::unique_lock<std::mutex> lock(mutexTxns);
-    cvTxns.wait(lock, [this] { return !fResizePending; });
+    cvTxns.wait(lock, [this] { return !fResizePending || fClosing; });
+    if (fClosing)
+        return false;
     ++nActiveTxns;
+    return true;
 }
 
 void CLMDBEnv::ReleaseTransactionLease()
@@ -508,6 +515,13 @@ bool CLMDBEnv::Sync(bool fForce)
 
 void CLMDBEnv::Close()
 {
+    // Stop new transaction leases and drain existing ones before closing the
+    // environment.  Lock order matches GrowMap(): mutexTxns before mutexEnv.
+    std::unique_lock<std::mutex> txnsLock(mutexTxns);
+    fClosing = true;
+    cvTxns.notify_all();
+    cvTxns.wait(txnsLock, [this] { return nActiveTxns == 0 && !fResizePending; });
+
     std::lock_guard<std::mutex> lock(mutexEnv);
 
     // Flush the memory map before tearing it down.  This is required for

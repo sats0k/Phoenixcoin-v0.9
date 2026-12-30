@@ -340,7 +340,8 @@ bool CLMDBTransaction::RecoverFromMapFull()
             return false;
         }
 
-        env->AcquireTransactionLease();
+        if (!env->AcquireTransactionLease())
+            return false;
         fLeaseHeld = true;
 
         MDB_txn *newTxn = nullptr;
@@ -587,7 +588,8 @@ std::unique_ptr<CDBTransaction> CLMDBDatabase::BeginTransaction(bool fReadOnly)
     // Take the resize lease before LMDB sees the transaction.  GrowMap()
     // blocks new transactions before draining existing ones, so a resize can
     // never overlap mdb_txn_begin().
-    env->AcquireTransactionLease();
+    if (!env->AcquireTransactionLease())
+        return nullptr;
 
     if (!fReadOnly) {
         // LMDB has a single writer per environment.  Fail fast instead of

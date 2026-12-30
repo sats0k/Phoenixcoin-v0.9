@@ -186,12 +186,14 @@ public:
     void ReleaseWriter();
 
     /**
-     * Transaction resize gate.  Every transaction holds a lease for its
-     * lifetime.  GrowMap() blocks new leases and waits for the active count to
-     * reach zero before calling mdb_env_set_mapsize(); LMDB explicitly
-     * requires that no transaction is active during a resize.
+     * Transaction resize and shutdown gate.  Every transaction holds a lease
+     * for its lifetime.  GrowMap() blocks new leases and waits for the active
+     * count to reach zero before calling mdb_env_set_mapsize(); LMDB explicitly
+     * requires that no transaction is active during a resize.  Close() blocks
+     * new leases and waits for the same count to reach zero before closing the
+     * environment.  Returns false when shutdown has begun.
      */
-    void AcquireTransactionLease();
+    bool AcquireTransactionLease();
     void ReleaseTransactionLease();
 
     /**
@@ -219,6 +221,7 @@ private:
     mutable std::condition_variable cvTxns;
     unsigned int nActiveTxns;
     bool fResizePending;
+    bool fClosing;
 };
 
 #endif // LMDBDB_H
