@@ -198,31 +198,40 @@ bool CLMDBEnv::GetStats(CLMDBStats &stats) const
     return true;
 }
 
-bool CLMDBEnv::GetDbStats(MDB_dbi dbi, CLMDBDBStats &stats) const
+bool CLMDBEnv::GetDbStats(MDB_dbi dbi, CLMDBDBStats &stats)
 {
-    std::lock_guard<std::mutex> lock(mutexEnv);
     stats = CLMDBDBStats();
-    if (!env)
+    if (!AcquireTransactionLease())
         return false;
 
-    MDB_txn *txn = nullptr;
-    if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) != 0)
-        return false;
+    bool fResult = false;
+    {
+        // Hold the lease across the entire LMDB read transaction.  mutexEnv
+        // is released before the lease: ReleaseTransactionLease() takes
+        // mutexTxns, and the lock order everywhere is mutexTxns -> mutexEnv.
+        std::lock_guard<std::mutex> lock(mutexEnv);
+        if (env) {
+            MDB_txn *txn = nullptr;
+            if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
+                MDB_stat stat;
+                const int rc = mdb_stat(txn, dbi, &stat);
+                mdb_txn_abort(txn);
+                if (rc == 0) {
+                    stats.fOpen = true;
+                    stats.nEntries = static_cast<size_t>(stat.ms_entries);
+                    stats.nDepth = static_cast<size_t>(stat.ms_depth);
+                    stats.nBranchPages = static_cast<size_t>(stat.ms_branch_pages);
+                    stats.nLeafPages = static_cast<size_t>(stat.ms_leaf_pages);
+                    stats.nOverflowPages = static_cast<size_t>(stat.ms_overflow_pages);
+                    stats.nPageSize = static_cast<size_t>(stat.ms_psize);
+                    fResult = true;
+                }
+            }
+        }
+    }
 
-    MDB_stat stat;
-    const int rc = mdb_stat(txn, dbi, &stat);
-    mdb_txn_abort(txn);
-    if (rc != 0)
-        return false;
-
-    stats.fOpen = true;
-    stats.nEntries = static_cast<size_t>(stat.ms_entries);
-    stats.nDepth = static_cast<size_t>(stat.ms_depth);
-    stats.nBranchPages = static_cast<size_t>(stat.ms_branch_pages);
-    stats.nLeafPages = static_cast<size_t>(stat.ms_leaf_pages);
-    stats.nOverflowPages = static_cast<size_t>(stat.ms_overflow_pages);
-    stats.nPageSize = static_cast<size_t>(stat.ms_psize);
-    return true;
+    ReleaseTransactionLease();
+    return fResult;
 }
 
 bool VerifyLMDBEnvironment(const std::string &path, bool fFullScan,
@@ -549,43 +558,58 @@ void CLMDBEnv::Close()
 
 bool CLMDBEnv::OpenDbi(const std::string &name, MDB_dbi &dbi, bool fCreate)
 {
-    std::lock_guard<std::mutex> lock(mutexEnv);
-
-    if (!env)
+    // A DBI open uses an internal LMDB transaction, so it must hold the same
+    // resize/shutdown lease as any other transaction.  Acquire it before
+    // mutexEnv to preserve the mutexTxns -> mutexEnv lock order.
+    if (!AcquireTransactionLease())
         return false;
 
-    std::map<std::string, MDB_dbi>::const_iterator it = mapDbis.find(name);
-    if (it != mapDbis.end()) {
-        dbi = it->second;
-        return true;
+    bool fWriterHeld = false;
+    bool fResult = false;
+    {
+        std::lock_guard<std::mutex> lock(mutexEnv);
+        if (env) {
+            std::map<std::string, MDB_dbi>::const_iterator it = mapDbis.find(name);
+            if (it != mapDbis.end()) {
+                dbi = it->second;
+                fResult = true;
+            } else if (fReadOnly || TryAcquireWriter()) {
+                // A writable DBI-open transaction obeys the same single-writer
+                // guard as BeginTransaction(); fail fast on contention.
+                fWriterHeld = !fReadOnly;
+                MDB_txn *txn = nullptr;
+                const unsigned int nTxnFlags = fReadOnly ? MDB_RDONLY : 0;
+                int rc = mdb_txn_begin(env, nullptr, nTxnFlags, &txn);
+                if (rc != 0) {
+                    printf("mdb_txn_begin failed: %s\n", mdb_strerror(rc));
+                } else {
+                    unsigned int flags = (fCreate && !fReadOnly) ? MDB_CREATE : 0;
+                    rc = mdb_dbi_open(txn, name.c_str(), flags, &dbi);
+                    if (rc != 0) {
+                        printf("mdb_dbi_open(%s) failed: %s\n", name.c_str(),
+                               mdb_strerror(rc));
+                        mdb_txn_abort(txn);
+                    } else {
+                        // Commit even for a read-only transaction: aborting
+                        // would discard the DBI handle instead of publishing
+                        // it to the environment.
+                        rc = mdb_txn_commit(txn);
+                        if (rc != 0) {
+                            printf("mdb_txn_commit failed: %s\n", mdb_strerror(rc));
+                        } else {
+                            mapDbis[name] = dbi;
+                            fResult = true;
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    MDB_txn *txn = nullptr;
-    const unsigned int nTxnFlags = fReadOnly ? MDB_RDONLY : 0;
-    int rc = mdb_txn_begin(env, nullptr, nTxnFlags, &txn);
-    if (rc != 0) {
-        printf("mdb_txn_begin failed: %s\n", mdb_strerror(rc));
-        return false;
-    }
-
-    unsigned int flags = (fCreate && !fReadOnly) ? MDB_CREATE : 0;
-    rc = mdb_dbi_open(txn, name.c_str(), flags, &dbi);
-    if (rc != 0) {
-        printf("mdb_dbi_open(%s) failed: %s\n", name.c_str(), mdb_strerror(rc));
-        mdb_txn_abort(txn);
-        return false;
-    }
-
-    // Commit even for a read-only transaction: aborting would discard the DBI
-    // handle instead of publishing it to the environment.
-    rc = mdb_txn_commit(txn);
-    if (rc != 0) {
-        printf("mdb_txn_commit failed: %s\n", mdb_strerror(rc));
-        return false;
-    }
-
-    mapDbis[name] = dbi;
-    return true;
+    if (fWriterHeld)
+        ReleaseWriter();
+    ReleaseTransactionLease();
+    return fResult;
 }
 
 bool CLMDBEnv::TryAcquireWriter()

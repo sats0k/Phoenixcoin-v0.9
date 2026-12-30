@@ -150,10 +150,12 @@ public:
 
     /**
      * Fills stats with mdb_stat() counters for one database handle.  Returns
-     * false when the environment is closed or a read transaction cannot be
-     * created.  Safe to call while another thread reads or writes.
+     * false when the environment is closed, shutdown has begun, or a read
+     * transaction cannot be created.  The internal read transaction holds a
+     * transaction lease, so it is counted by resize and shutdown.  Safe to
+     * call while another thread reads or writes.
      */
-    bool GetDbStats(MDB_dbi dbi, CLMDBDBStats &stats) const;
+    bool GetDbStats(MDB_dbi dbi, CLMDBDBStats &stats);
 
     bool IsOpen() const { return env != nullptr; }
     MDB_env *GetEnv() const { return env; }
@@ -165,7 +167,10 @@ public:
 
     /**
      * Open (and cache) a named sub-database.  When fCreate is false the
-     * sub-database must already exist.
+     * sub-database must already exist.  The internal LMDB transaction holds a
+     * transaction lease, and a writable open also takes the writer lock
+     * (failing fast on contention), so DBI opens obey the same resize and
+     * shutdown gates as regular transactions.
      */
     bool OpenDbi(const std::string &name, MDB_dbi &dbi, bool fCreate = true);
 
