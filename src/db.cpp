@@ -802,10 +802,18 @@ bool IsChainLMDBEmpty(bool& fEmpty)
     if (!txn)
         return false;
     std::unique_ptr<CDBIterator> it = txn->NewIterator();
+    if (!it)
+    {
+        txn->Abort();
+        return false;
+    }
     it->SeekToFirst();
     fEmpty = !it->Valid();
+    const bool fError = it->Error();
     it.reset();
-    return txn->Commit();
+    if (fError || !txn->Commit())
+        return false;
+    return true;
 }
 
 bool MissingLMDBChainIndexError(const std::filesystem::path& pathChain)
@@ -2090,7 +2098,14 @@ bool CTxDB::LoadBlockIndexGuts()
             return error("%s() : deserialize error", __PRETTY_FUNCTION__);
         }
     }
+    const bool fError = it->Error();
     it.reset();
+
+    if (fError)
+    {
+        txn->Abort();
+        return error("%s() : iterator error while scanning block index", __PRETTY_FUNCTION__);
+    }
 
     return txn->Commit();
 }
