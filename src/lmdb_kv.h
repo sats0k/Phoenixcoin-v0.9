@@ -9,6 +9,7 @@
 #include "lmdbdb.h"
 
 #include <deque>
+#include <set>
 #include <lmdb.h>
 
 class CLMDBTransaction;
@@ -23,6 +24,7 @@ class CLMDBIterator : public CDBIterator
     bool fError;
 
     bool MatchesPrefix() const;
+    void Detach();
 public:
     CLMDBIterator(MDB_txn *txn, MDB_dbi dbi, CLMDBTransaction *owner,
                   const CDBKey &prefix = CDBKey());
@@ -36,6 +38,8 @@ public:
     void Prev() override;
     CDBKey Key() const override;
     CDBValue Value() const override;
+
+    friend class CLMDBTransaction;
 };
 
 class CLMDBTransaction : public CDBTransaction
@@ -61,6 +65,7 @@ class CLMDBTransaction : public CDBTransaction
     // wallet values are not copied (and left behind in freed memory) as the
     // log grows.  ClearMutations() cleanses every record before release.
     std::deque<Mutation> mutations;
+    std::set<CLMDBIterator*> activeIterators;
 
     void ReleaseWriter();
     void ReleaseLease();
@@ -79,8 +84,9 @@ class CLMDBTransaction : public CDBTransaction
     int ReplayMutations();
 
     friend class CLMDBIterator;
-    void IteratorOpened();
-    void IteratorClosed();
+    void IteratorOpened(CLMDBIterator* it);
+    void IteratorClosed(CLMDBIterator* it);
+    void DetachIterators();
 
 public:
     CLMDBTransaction(MDB_txn *tx, MDB_dbi d, bool fReadOnly, CLMDBEnv *env,

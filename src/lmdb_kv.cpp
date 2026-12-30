@@ -60,12 +60,22 @@ CLMDBIterator::CLMDBIterator(MDB_txn *txn, MDB_dbi d, CLMDBTransaction *owner,
     : cursor(nullptr), prefix(keyPrefix), owner(owner), valid(false), fError(false)
 {
     if (owner)
-        owner->IteratorOpened();
+        owner->IteratorOpened(this);
 
     if (!txn || mdb_cursor_open(txn, d, &cursor) != 0) {
         cursor = nullptr;
         fError = true;
     }
+}
+
+void CLMDBIterator::Detach()
+{
+    if (cursor) {
+        mdb_cursor_close(cursor);
+        cursor = nullptr;
+    }
+    valid = false;
+    owner = nullptr;
 }
 
 CLMDBIterator::~CLMDBIterator()
@@ -75,7 +85,7 @@ CLMDBIterator::~CLMDBIterator()
         cursor = nullptr;
     }
     if (owner)
-        owner->IteratorClosed();
+        owner->IteratorClosed(this);
 }
 
 bool CLMDBIterator::Valid() const
@@ -196,6 +206,31 @@ CLMDBTransaction::CLMDBTransaction(MDB_txn *tx, MDB_dbi d, bool readOnly,
 {
 }
 
+void CLMDBTransaction::IteratorOpened(CLMDBIterator* it)
+{
+    ++nActiveIterators;
+    if (it)
+        activeIterators.insert(it);
+}
+
+void CLMDBTransaction::IteratorClosed(CLMDBIterator* it)
+{
+    if (it)
+        activeIterators.erase(it);
+    if (nActiveIterators > 0)
+        --nActiveIterators;
+}
+
+void CLMDBTransaction::DetachIterators()
+{
+    for (CLMDBIterator* it : activeIterators) {
+        if (it)
+            it->Detach();
+    }
+    activeIterators.clear();
+    nActiveIterators = 0;
+}
+
 void CLMDBTransaction::ReleaseWriter()
 {
     if (fWriterHeld && env) {
@@ -247,16 +282,6 @@ void CLMDBTransaction::RecordErase(const CDBKey &key)
     mutations.push_back(std::move(m));
 }
 
-void CLMDBTransaction::IteratorOpened()
-{
-    ++nActiveIterators;
-}
-
-void CLMDBTransaction::IteratorClosed()
-{
-    if (nActiveIterators > 0)
-        --nActiveIterators;
-}
 
 int CLMDBTransaction::ReplayMutations()
 {
@@ -345,6 +370,8 @@ bool CLMDBTransaction::RecoverFromMapFull()
 
 CLMDBTransaction::~CLMDBTransaction()
 {
+    if (nActiveIterators > 0)
+        DetachIterators();
     if (txn) {
         mdb_txn_abort(txn);
         txn = nullptr;
@@ -431,6 +458,12 @@ std::unique_ptr<CDBIterator> CLMDBTransaction::NewIterator(const CDBKey &prefix)
 
 bool CLMDBTransaction::Commit()
 {
+    if (nActiveIterators > 0) {
+        printf("mdb_txn_commit refused: %d iterator(s) still active\n",
+               nActiveIterators);
+        return false;
+    }
+
     if (!txn) {
         ClearMutations();
         ReleaseWriter();
@@ -470,6 +503,8 @@ bool CLMDBTransaction::Commit()
 
 void CLMDBTransaction::Abort()
 {
+    if (nActiveIterators > 0)
+        DetachIterators();
     if (txn) {
         mdb_txn_abort(txn);
         txn = nullptr;
